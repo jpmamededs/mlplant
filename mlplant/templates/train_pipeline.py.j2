@@ -463,6 +463,21 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
             mlflow.log_params({**params, "task": task, "target": target, "selected_model": outcome["selected"]})
             if outcome["metrics"]:
                 mlflow.log_metrics({k.replace(".", "_"): v for k, v in outcome["metrics"].items()})
+            registered_name = os.getenv("MLPLANT_MLFLOW_REGISTERED_MODEL", "").strip()
+            if registered_name:
+                # Governance: also version the selected estimator in the MLflow model registry
+                # (Azure ML workspaces and SageMaker managed MLflow expose this registry natively).
+                try:
+                    import mlflow.sklearn
+
+                    mlflow.sklearn.log_model(
+                        outcome["models"][outcome["selected"]], "model",
+                        registered_model_name=registered_name,
+                        input_example=X_train.head(3),
+                    )
+                    log(f"Registered '{registered_name}' in the MLflow model registry")
+                except Exception as exc:
+                    warnings.append(f"MLflow model registration failed: {exc}")
 {% else %}
     outcome = fit_and_score()
 {% endif %}

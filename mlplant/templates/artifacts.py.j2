@@ -26,10 +26,62 @@ ARTIFACT_SCHEMA_VERSION = "2.0.0"
 {% endif %}
 
 
+def _looks_like_artifacts(path: Path) -> bool:
+    return (path / "metadata.json").is_file() or (path / "models").is_dir()
+
+
+def _download_gcs(uri: str) -> Optional[Path]:
+    """Vertex AI passes the registered model location as AIP_STORAGE_URI (gs://...)."""
+    target = Path(os.getenv("MLPLANT_DOWNLOAD_DIR", "/tmp/mlplant-artifacts"))
+    if _looks_like_artifacts(target):
+        return target
+    try:
+        from google.cloud import storage  # installed in the image when built with --cloud gcp
+    except ImportError:
+        return None
+    bucket_name, _, prefix = uri[len("gs://"):].partition("/")
+    client = storage.Client()
+    for blob in client.list_blobs(bucket_name, prefix=prefix):
+        if blob.name.endswith("/"):
+            continue
+        relative = blob.name[len(prefix):].lstrip("/")
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(str(destination))
+    return target if _looks_like_artifacts(target) else None
+
+
 def artifacts_dir() -> Path:
+    """Where artifacts are read from, in priority order:
+
+    1. ``MLPLANT_ARTIFACTS_DIR``                      explicit override
+    2. ``AZUREML_MODEL_DIR`` (Azure ML)               registered model mounted by the endpoint
+    3. ``/opt/ml/model`` (SageMaker)                  model.tar.gz extracted by the endpoint
+    4. ``AIP_STORAGE_URI`` (Vertex AI)                registered model copied from GCS
+    5. ``<project>/artifacts``                        baked into the image / local training
+    """
     custom = os.getenv("MLPLANT_ARTIFACTS_DIR", "").strip()
-    path = Path(custom) if custom else PROJECT_ROOT / "artifacts"
-    return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+    if custom:
+        path = Path(custom)
+        return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+
+    azure = os.getenv("AZUREML_MODEL_DIR", "").strip()
+    if azure:
+        for candidate in (Path(azure) / "artifacts", Path(azure)):
+            if _looks_like_artifacts(candidate):
+                return candidate
+
+    sagemaker = Path("/opt/ml/model")
+    if _looks_like_artifacts(sagemaker):
+        return sagemaker
+
+    vertex = os.getenv("AIP_STORAGE_URI", "").strip()
+    if vertex.startswith("gs://"):
+        downloaded = _download_gcs(vertex)
+        if downloaded is not None:
+            return downloaded
+
+    return PROJECT_ROOT / "artifacts"
 
 
 def models_dir() -> Path:

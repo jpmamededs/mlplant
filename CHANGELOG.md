@@ -21,6 +21,9 @@
 - Spec-Driven Development: spec-kit skills, constitution, specs 001–004, docs.
 - Test-suite (unit + end-to-end).
 
+- **Cloud provisioning** (spec 006): `--cloud azure|gcp|aws` generates `deploy/<cloud>/` scripts on the official SDKs (Azure ML, Vertex AI, SageMaker). They register versioned models with a governance model card, push the image and deploy it to managed endpoints. SageMaker gets an approval gate, and tracking goes to MLflow or Vertex Experiments. The API gains `/ping` and `/invocations`, and the container reads the model from `AZUREML_MODEL_DIR`, `/opt/ml/model` or `AIP_STORAGE_URI`, accepts `AIP_HTTP_PORT` and the `serve` start command. `MLPLANT_MLFLOW_REGISTERED_MODEL` registers the estimator in MLflow.
+- **Several notebooks as one pipeline** (spec 005): `build`/`inspect`/`doctor` accept files, folders and globs, plus `# %%` scripts. Unannotated notebooks get their step from the file name, EDA notebooks are ignored, file hand-offs between notebooks become in-memory data flow, and local helper modules (`utils.py`) are copied into the project. New: `mlplant init --multi`, `notebooks:` in `mlplant.yaml`.
+- `train_test_split` in the train step is removed (mlplant performs the split).
 - Notebook-wide import resolution: imports from any cell (even unannotated) reach the generated modules that use them.
 
 ### Fixed

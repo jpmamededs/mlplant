@@ -2,9 +2,11 @@
 cli.py — mlplant command-line interface (Typer).
 
     mlplant init demo.ipynb                         # write an annotated example notebook
+    mlplant init demo/ --multi                      # ...or a folder of stage notebooks
     mlplant inspect notebook.ipynb                  # show detected steps and options
     mlplant doctor notebook.ipynb                   # preflight diagnostics
     mlplant build notebook.ipynb -o api --docker --ui
+    mlplant build notebooks/ -o api                 # several notebooks / scripts / globs
     mlplant serve api                               # run the generated API locally
 """
 
@@ -14,7 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 from rich.console import Console
@@ -27,7 +29,7 @@ from mlplant import __version__
 from mlplant.builder import BuildOptions, build_project
 from mlplant.config_file import find_and_load
 from mlplant.doctor import analyze_notebook, apply_fixes, export_fix_plan, merge_requirements, to_json
-from mlplant.parser import parse_notebook
+from mlplant.parser import discover_sources, parse_sources
 
 app = typer.Typer(
     name="mlplant",
@@ -101,13 +103,38 @@ def _run_python(args, cwd: Path, env: Optional[dict] = None) -> subprocess.Compl
     )
 
 
+SOURCES_HELP = (
+    "Notebooks (.ipynb), [bold]# %%[/bold] scripts (.py), folders or glob patterns. "
+    "Several sources are combined in order (e.g. one notebook per stage)."
+)
+
+
+def _resolve_sources(sources: Optional[List[str]]) -> List[str]:
+    """CLI sources, or `notebooks:` from mlplant.yaml in the current folder."""
+    sources = list(sources or [])
+    if not sources:
+        sources = [str(s) for s in (find_and_load(Path.cwd()).get("notebooks") or [])]
+    if not sources:
+        _fail("give at least one notebook, script or folder (or list `notebooks:` in mlplant.yaml).")
+    try:
+        discover_sources(sources)
+    except FileNotFoundError as exc:
+        _fail(str(exc))
+    return sources
+
+
+def _config_dir(sources: List[str]) -> Path:
+    first = Path(sources[0])
+    return first if first.is_dir() else first.parent
+
+
 # ---------------------------------------------------------------------------
 # build
 # ---------------------------------------------------------------------------
 
 @app.command("build")
 def build(
-    notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file."),
+    notebooks: Optional[List[str]] = typer.Argument(None, help=SOURCES_HELP, show_default=False),
     output: str = typer.Option("./output", "--output", "-o", help="Destination directory.", rich_help_panel="Output"),
     port: int = typer.Option(8000, "--port", help="Port the API listens on.", rich_help_panel="Output"),
     title: str = typer.Option("mlplant API", "--title", help="API title (Swagger / UI).", rich_help_panel="Output"),
@@ -117,19 +144,23 @@ def build(
     mlflow: bool = typer.Option(False, "--mlflow", help="Track training runs with [bold]MLflow[/bold].", rich_help_panel="Integrations"),
     ci: str = typer.Option("", "--ci", metavar="PLATFORM", help="CI pipeline: [bold]github[/bold] | [bold]gitlab[/bold].", rich_help_panel="Integrations"),
     ui: bool = typer.Option(False, "--ui", help="Generate the React web UI (served by the API once built).", rich_help_panel="Integrations"),
+    cloud: Optional[List[str]] = typer.Option(
+        None, "--cloud", metavar="TARGET",
+        help="Provision for [bold]azure[/bold] (Azure ML), [bold]gcp[/bold] (Vertex AI) or [bold]aws[/bold] (SageMaker): "
+             "model registry, versioning, managed endpoint, MLflow/experiments. Repeatable.",
+        rich_help_panel="Integrations",
+    ),
     train_after_build: bool = typer.Option(True, "--train/--no-train", help="Run train_pipeline.py after generating.", rich_help_panel="Integrations"),
     mode: str = typer.Option("flex", "--mode", help="flex (best effort) or strict (fail on warnings).", rich_help_panel="Safety"),
     smoke_test: bool = typer.Option(False, "--smoke-test", help="Compile and import the generated app.", rich_help_panel="Safety"),
     emit_build_report: bool = typer.Option(True, "--build-report/--no-build-report", help="Write mlplant_build_report.json.", rich_help_panel="Safety"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Never prompt (assume yes).", rich_help_panel="Safety"),
 ):
-    """Build a deploy-ready [bold]FastAPI[/bold] project from an annotated notebook."""
-    path = Path(notebook)
-    if not path.exists():
-        _fail(f"Notebook not found: {path}")
+    """Build a deploy-ready [bold]FastAPI[/bold] project from one or many annotated notebooks."""
+    sources = _resolve_sources(notebooks)
 
     # mlplant.yaml values act as defaults; explicit CLI flags win.
-    cfg = find_and_load(path.parent)
+    cfg = find_and_load(_config_dir(sources))
     output = output if output != "./output" else str(cfg.get("output", output))
     port = port if port != 8000 else int(cfg.get("port", port))
     title = title if title != "mlplant API" else str(cfg.get("title", title))
@@ -144,6 +175,15 @@ def build(
     if emit_build_report:
         emit_build_report = bool(cfg.get("build_report", True))
 
+    cfg_cloud = cfg.get("cloud") or []
+    clouds = [c.strip().lower() for c in (list(cloud or []) or ([cfg_cloud] if isinstance(cfg_cloud, str) else list(cfg_cloud)))]
+    clouds = [part for c in clouds for part in c.split(",") if part]
+    invalid = sorted(set(clouds) - {"azure", "gcp", "aws"})
+    if invalid:
+        _fail(f"--cloud must be azure, gcp or aws (got: {', '.join(invalid)}).")
+    if clouds:
+        docker = True
+
     if mode not in _VALID_MODES:
         _fail("--mode must be 'flex' or 'strict'.")
     if ci not in _VALID_CI:
@@ -153,12 +193,13 @@ def build(
     if workers < 1:
         _fail("--workers must be >= 1.")
 
-    console.print(Panel(f"[bold cyan]mlplant build[/bold cyan]  {path.name} {ARROW} {output}"))
+    label = Path(sources[0]).name if len(sources) == 1 else f"{len(sources)} inputs"
+    console.print(Panel(f"[bold cyan]mlplant build[/bold cyan]  {label} {ARROW} {output}"))
 
     try:
-        parse_result = parse_notebook(path)
+        parse_result = parse_sources(sources)
     except Exception as exc:
-        _fail(f"Could not parse notebook: {exc}")
+        _fail(f"Could not parse the sources: {exc}")
 
     if not parse_result.detected_steps:
         if mode == "strict":
@@ -172,7 +213,9 @@ def build(
                 raise typer.Exit(code=0)
 
     options = BuildOptions(
-        notebook=str(path),
+        notebooks=sources,
+        clouds=clouds,
+        cloud_settings={c: dict(cfg.get(c) or {}) for c in ("azure", "gcp", "aws")},
         output=output,
         port=port,
         title=title,
@@ -201,6 +244,11 @@ def build(
     console.print(f"[bold green]{OK}[/bold green] Project generated at [bold]{destination}[/bold]")
     report = options.extra.get("build_report") or {}
     console.print(f"  steps: {', '.join(report.get('detected_steps', [])) or 'none'}")
+    if len(report.get("sources") or []) > 1:
+        for step, files in (report.get("step_sources") or {}).items():
+            console.print(f"  {step:<14} {ARROW} {', '.join(files)}")
+    if report.get("local_modules"):
+        console.print(f"  local modules copied: {', '.join(report['local_modules'])}")
     if report.get("options"):
         console.print(f"  options: {report['options']}")
     for warning in report.get("warnings") or []:
@@ -228,7 +276,7 @@ def build(
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
         progress.add_task("Training generated pipeline...", total=None)
         completed = _run_python(
-            [str(destination / "train_pipeline.py"), "--data-root", str(path.resolve().parent)],
+            [str(destination / "train_pipeline.py"), "--data-root", str(options.extra.get("data_root") or Path.cwd())],
             cwd=destination,
             env=env,
         )
@@ -255,6 +303,9 @@ def build(
 
 def _print_next_steps(destination: Path, ui: bool, docker: bool, port: int) -> None:
     lines = [f"cd {destination}", f"uvicorn main:app --port {port}      # or: mlplant serve {destination}"]
+    for target in ("azure", "gcp", "aws"):
+        if (destination / "deploy" / target).is_dir():
+            lines.append(f"python deploy/{target}/deploy_{target}.py plan    # then: all")
     if ui:
         lines.append("cd ui && npm install && npm run dev     # UI with hot reload")
     if docker:
@@ -290,11 +341,23 @@ def serve(
 
 @app.command("init")
 def init(
-    notebook: str = typer.Argument("mlplant_demo.ipynb", help="Where to write the example notebook."),
+    notebook: str = typer.Argument("mlplant_demo.ipynb", help="Where to write the example notebook (a folder with --multi)."),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing file."),
+    multi: bool = typer.Option(False, "--multi", help="Write a folder of stage notebooks + a helper module instead."),
 ):
     """Write an annotated example notebook (Iris, no download needed)."""
-    from mlplant.examples import write_iris_notebook
+    from mlplant.examples import write_iris_notebook, write_iris_stage_notebooks
+
+    if multi:
+        folder = Path(notebook if notebook != "mlplant_demo.ipynb" else "mlplant_demo")
+        if folder.exists() and any(folder.iterdir()) and not force:
+            _fail(f"{folder} is not empty (use --force to overwrite).")
+        written = write_iris_stage_notebooks(folder)
+        console.print(f"[bold green]{OK}[/bold green] Stage notebooks written to [bold]{folder}[/bold]:")
+        for name in written:
+            console.print(f"  - {name}")
+        console.print(f"  next: [bold]mlplant build {folder} --output ./api --ui[/bold]")
+        return
 
     path = Path(notebook)
     if path.exists() and not force:
@@ -310,22 +373,35 @@ def init(
 # ---------------------------------------------------------------------------
 
 @app.command("inspect")
-def inspect(notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file.")):
+def inspect(notebooks: Optional[List[str]] = typer.Argument(None, help=SOURCES_HELP, show_default=False)):
     """Show the steps, options and contract mlplant detects, without generating files."""
     from mlplant.builder import split_module_body, step_entrypoint
+    from mlplant.handoff import resolve_handoffs
     from mlplant.schema_gen import infer_fields
 
-    path = Path(notebook)
-    if not path.exists():
-        _fail(f"Notebook not found: {path}")
-    result = parse_notebook(path)
+    sources = _resolve_sources(notebooks)
+    result = parse_sources(sources)
+    result.blocks, _handoffs, notes = resolve_handoffs(result.blocks)
+    result.diagnostics.extend(notes)
+
+    if len(result.sources) > 1:
+        files = Table(title="Sources", title_justify="left")
+        files.add_column("#", justify="right")
+        files.add_column("file")
+        files.add_column("step decided by")
+        files.add_column("step")
+        for i, src in enumerate(result.sources, 1):
+            how = {"annotated": "annotations", "filename": "file name", "ignored": "ignored"}[src.mode]
+            files.add_row(str(i), src.name, how, src.step or ("-" if src.mode == "ignored" else "per cell"))
+        console.print(files)
+
     if not result.detected_steps:
-        console.print("[yellow]No mlplant annotations found in the notebook.[/yellow]")
+        console.print("[yellow]No mlplant annotations found.[/yellow]")
         return
 
     table = Table(title="Detected steps", title_justify="left")
     table.add_column("step", style="green")
-    table.add_column("cells")
+    table.add_column("sources" if len(result.sources) > 1 else "cells", overflow="fold")
     table.add_column("lines", justify="right")
     table.add_column("style")
     table.add_column("options")
@@ -334,7 +410,8 @@ def inspect(notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/
         entry = step_entrypoint(step, module_code, body)
         table.add_row(
             step,
-            ", ".join(str(i) for i in result.cell_map.get(step, [])),
+            ", ".join(result.step_sources.get(step, [])) if len(result.sources) > 1
+            else ", ".join(str(i) for i in result.cell_map.get(step, [])),
             str(len(result.blocks[step].splitlines())),
             f"function {entry}()" if entry else "inline code",
             ", ".join(f"{k}={v!r}" for k, v in result.step_options.get(step, {}).items()),
@@ -356,7 +433,7 @@ def inspect(notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/
 
 @app.command("doctor")
 def doctor(
-    notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file."),
+    notebooks: Optional[List[str]] = typer.Argument(None, help=SOURCES_HELP, show_default=False),
     strict: bool = typer.Option(False, "--strict", help="Exit non-zero when warnings or errors are found."),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
     export_fixes: str = typer.Option("", "--export-fixes", help="Write a JSON fix plan to this path."),
@@ -364,13 +441,15 @@ def doctor(
     apply: bool = typer.Option(False, "--apply", help="Apply safe automatic fixes (dry-run by default)."),
     dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run", help="Preview fixes without writing files."),
 ):
-    """Run preflight diagnostics on a notebook before building."""
-    path = Path(notebook)
-    if not path.exists():
-        _fail(f"Notebook not found: {path}")
+    """Run preflight diagnostics on one or many notebooks before building."""
+    sources = _resolve_sources(notebooks)
+    paths = discover_sources(sources)
+    path = paths[0]
+    if apply and len(paths) > 1:
+        _fail("--apply edits a single notebook; run it on one file at a time.")
 
     try:
-        report = analyze_notebook(path)
+        report = analyze_notebook(paths if len(paths) > 1 else path)
     except Exception as exc:
         _fail(f"doctor failed: {exc}")
 

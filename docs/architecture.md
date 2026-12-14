@@ -3,10 +3,13 @@
 ## Build pipeline (the CLI)
 
 ```text
-notebook.ipynb
-   │  parser.py      AST annotation parsing, sticky/skip rules, noise removal, wrapper inlining
+notebook.ipynb  |  notebooks/ (one per stage)  |  # %% scripts  |  globs
+   │  parser.py      source discovery/order, AST annotation parsing, per-file sticky/skip rules,
+   │                 filename step inference, noise removal, wrapper inlining
    ▼
-ParseResult {step → code, options}
+ParseResult {step → code, options, sources, step_sources}
+   │  handoff.py     file hand-offs between notebooks → in-memory data flow
+   │  local_modules  helper modules (utils.py) → copied into src/
    │  builder.py     adapt code per step (frame renaming, return variable, split removal,
    │                 entry points, import injection) and render Jinja templates
    │  schema_gen.py  build-time contract (predict signature > features option > code)
@@ -21,12 +24,15 @@ ParseResult {step → code, options}
 | Module | Responsibility |
 |---|---|
 | `mlplant/decorators.py` | Runtime markers: options validation, transparent `def _():` execution, registry |
-| `mlplant/parser.py` | Notebook → steps |
+| `mlplant/parser.py` | Sources (notebooks, `# %%` scripts, folders, globs) → steps |
 | `mlplant/builder.py` | Steps → project files |
 | `mlplant/schema_gen.py` | Build-time input contract |
 | `mlplant/deps.py` | Dependency inference (shared with doctor) |
 | `mlplant/doctor.py` | Preflight diagnostics and safe auto-fixes |
-| `mlplant/examples.py` | Demo notebook (`mlplant init`, tests) |
+| `mlplant/handoff.py` | File hand-offs between notebooks → in-memory data flow |
+| `mlplant/local_modules.py` | Finds and copies helper modules (`utils.py`) imported by the sources |
+| `mlplant/templates/deploy/` | Cloud targets: Azure ML, Vertex AI, SageMaker scripts (`--cloud`) |
+| `mlplant/examples.py` | Demo notebooks (`mlplant init`, `--multi`, tests) |
 | `mlplant/plugins.py` | `pre_build` / `post_step` / `post_build` hooks |
 | `mlplant/config_file.py` | `mlplant.yaml` defaults |
 | `mlplant/cli.py` | `init`, `inspect`, `doctor`, `build`, `serve` |

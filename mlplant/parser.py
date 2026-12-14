@@ -31,7 +31,7 @@ import textwrap
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import nbformat
 
@@ -431,6 +431,8 @@ class ParseResult:
         step_options: Optional[Dict[str, Dict[str, Any]]] = None,
         cell_map: Optional[Dict[str, List[int]]] = None,
         notebook_imports: Optional[Dict[str, str]] = None,
+        sources: Optional[List["SourceInfo"]] = None,
+        step_sources: Optional[Dict[str, List[str]]] = None,
     ):
         self.blocks = blocks
         self.metadata = metadata
@@ -440,6 +442,10 @@ class ParseResult:
         self.cell_map: Dict[str, List[int]] = cell_map or {}
         # bound name -> import statement, from every code cell (annotated or not)
         self.notebook_imports: Dict[str, str] = notebook_imports or {}
+        # every source file read, in order, and how its step was decided
+        self.sources: List[SourceInfo] = sources or []
+        # step -> source files (by name) that contributed code to it
+        self.step_sources: Dict[str, List[str]] = step_sources or {}
         self.detected_steps: List[str] = [step for step in PIPELINE_ANNOTATIONS if step in blocks]
 
     def __repr__(self) -> str:
@@ -478,61 +484,229 @@ def collect_imports(sources: Iterable[str]) -> Dict[str, str]:
     return found
 
 
-def parse_notebook(notebook_path: str | Path) -> ParseResult:
-    """Read notebook cells and return consolidated code grouped by pipeline step."""
-    path = Path(notebook_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Notebook not found: {path}")
+# ---------------------------------------------------------------------------
+# Sources: notebooks and percent-format scripts, one or many
+# ---------------------------------------------------------------------------
 
-    notebook = nbformat.read(str(path), as_version=4)
-    code_cells = [(i, c) for i, c in enumerate(notebook.cells) if c.cell_type == "code"]
-    ctx = AnnotationContext.from_sources(c.source for _, c in code_cells)
+SOURCE_SUFFIXES = {".ipynb", ".py"}
+_SKIP_DIRS = {".ipynb_checkpoints", "__pycache__", "node_modules", ".venv", "venv", "env", ".git",
+              "site-packages", "dist", "build", "output", "artifacts"}
+_PY_CELL_MARKER = re.compile(r"^\s*#\s*(%%|In\[\s*\d*\s*\]:)")
+
+# Filename keywords → step. "Strong" keywords decide on their own; "weak" ones
+# (model, data, score…) only count when no strong keyword matches. When several
+# steps match, the one named first in the file name wins: 01_load_train_data → load_data.
+FILENAME_STRONG_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "skip": ("eda", "explor", "analysis", "analise", "scratch", "sandbox", "playground", "draft", "rascunho", "viz", "visual", "plot"),
+    "config": ("config", "settings", "params", "constants", "constantes"),
+    "load_data": ("load", "ingest", "extract", "carga", "carregamento"),
+    "preprocessing": ("preprocess", "prep", "clean", "limpeza", "wrangl", "tratamento"),
+    "features": ("feature", "engineer"),
+    "train": ("train", "treino", "treinamento", "fit", "tuning", "hyperparam"),
+    "evaluate": ("eval", "metric", "valid", "avalia"),
+    "predict": ("predict", "inference", "infer", "serving", "predicao", "previsao"),
+}
+FILENAME_WEAK_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "train": ("model", "modelo", "modelagem"),
+    "load_data": ("data", "dados", "read", "import", "source"),
+    "features": ("transform", "fe"),
+    "evaluate": ("score", "test"),
+}
+
+
+@dataclass
+class SourceCell:
+    file: Path
+    index: int
+    source: str
+    tags: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SourceInfo:
+    path: str
+    name: str
+    mode: str          # "annotated" | "filename" | "ignored"
+    step: Optional[str] = None
+    cells: int = 0
+
+
+def _natural_key(path: Path):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
+
+
+def _has_marker_text(path: Path) -> bool:
+    try:
+        return "mlplant" in path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def discover_sources(inputs: Sequence[str | Path]) -> List[Path]:
+    """Expand files, folders and glob patterns into an ordered list of source files.
+
+    Argument order is kept; inside a folder (searched recursively, skipping
+    checkpoints, virtualenvs and build output) files are naturally sorted. In
+    folders, ``.py`` files count as sources only if they mention mlplant — other
+    ``.py`` files are helper modules.
+    """
+    found: List[Path] = []
+    for raw in inputs:
+        raw = str(raw)
+        if any(ch in raw for ch in "*?["):
+            import glob as _glob
+            matches = [Path(m) for m in _glob.glob(raw, recursive=True)]
+            candidates = sorted((m for m in matches if m.is_file() and m.suffix in SOURCE_SUFFIXES), key=_natural_key)
+        else:
+            path = Path(raw)
+            if not path.exists():
+                raise FileNotFoundError(f"Source not found: {path}")
+            if path.is_dir():
+                candidates = []
+                for item in path.rglob("*"):
+                    if any(part in _SKIP_DIRS or part.startswith(".") for part in item.relative_to(path).parts[:-1]):
+                        continue
+                    if item.is_file() and item.suffix == ".ipynb" and not item.name.startswith("."):
+                        candidates.append(item)
+                    elif item.is_file() and item.suffix == ".py" and _has_marker_text(item):
+                        candidates.append(item)
+                candidates.sort(key=lambda p: [_natural_key(Path(part)) for part in p.relative_to(path).parts])
+            else:
+                candidates = [path]
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved not in [f.resolve() for f in found]:
+                found.append(candidate)
+    if not found:
+        raise FileNotFoundError("No notebooks (.ipynb) or annotated scripts (.py) were found in: " + ", ".join(map(str, inputs)))
+    return found
+
+
+def load_source_cells(path: Path) -> Tuple[List[SourceCell], Dict[str, Any]]:
+    """Code cells of a notebook, or of a ``# %%`` percent-format script."""
+    if path.suffix == ".ipynb":
+        notebook = nbformat.read(str(path), as_version=4)
+        cells = [
+            SourceCell(path, i, cell.source or "", list(cell.get("metadata", {}).get("tags", []) or []))
+            for i, cell in enumerate(notebook.cells)
+            if cell.cell_type == "code"
+        ]
+        return cells, dict(notebook.metadata)
+
+    text = path.read_text(encoding="utf-8")
+    chunks: List[List[str]] = [[]]
+    for line in text.splitlines():
+        if _PY_CELL_MARKER.match(line):
+            chunks.append([])
+            if "[markdown]" in line:
+                chunks[-1].append("#__markdown__")
+            continue
+        chunks[-1].append(line)
+    cells = []
+    for i, chunk in enumerate(chunks):
+        body = "\n".join(chunk).strip("\n")
+        if not body.strip() or body.startswith("#__markdown__"):
+            continue
+        cells.append(SourceCell(path, i, body))
+    return cells, {}
+
+
+def infer_step_from_filename(path: Path) -> Optional[str]:
+    """Step suggested by a file name such as ``03_feature_engineering.ipynb`` (or None)."""
+    tokens = [t for t in re.split(r"[^a-z]+", path.stem.lower()) if t]
+    for table in (FILENAME_STRONG_KEYWORDS, FILENAME_WEAK_KEYWORDS):
+        for token in tokens:  # first matching word in the name wins
+            for step, keywords in table.items():
+                if any(token == k or (len(k) > 3 and k in token) for k in keywords):
+                    return step
+    return None
+
+
+def parse_notebook(notebook_path: str | Path) -> ParseResult:
+    """Parse a single notebook (or script). See :func:`parse_sources`."""
+    return parse_sources([notebook_path])
+
+
+def parse_sources(inputs: Sequence[str | Path]) -> ParseResult:
+    """Read one or many notebooks/scripts and group their code by pipeline step.
+
+    Sticky annotations reset at every file boundary. With two or more sources, a
+    file without any annotation takes its step from its file name (or is ignored
+    when the name signals exploration or matches no step).
+    """
+    paths = discover_sources(inputs)
+    multi = len(paths) > 1
 
     step_blocks: Dict[str, List[str]] = defaultdict(list)
-    cell_map: Dict[str, List[int]] = defaultdict(list)
+    cell_map: Dict[str, List[Any]] = defaultdict(list)
+    step_sources: Dict[str, List[str]] = defaultdict(list)
     step_options: Dict[str, Dict[str, Any]] = defaultdict(dict)
     options: Dict[str, Any] = {}
-    current_step: Optional[str] = None
     diagnostics: List[str] = []
+    sources: List[SourceInfo] = []
+    all_cells: List[SourceCell] = []
+    metadata: Dict[str, Any] = {}
     stripped_runtime_cells = 0
-    skipped_cells = 0
 
-    for index, cell in code_cells:
-        source = cell.source or ""
-        if not source.strip():
-            continue
+    for path in paths:
+        cells, file_meta = load_source_cells(path)
+        metadata = metadata or file_meta
+        all_cells.extend(cells)
+        ctx = AnnotationContext.from_sources(c.source for c in cells)
 
-        # Cells that only import mlplant carry no pipeline code.
-        if all(
-            not line.strip() or re.match(r"^\s*(import\s+mlplant(\s+as\s+\w+)?|from\s+mlplant\s+import\b.*)\s*$", line)
-            for line in source.splitlines()
-        ):
-            continue
-
-        annotation = detect_annotation_full(source, ctx)
-        has_inline_annotation = annotation is not None
-        if annotation is None:
-            annotation = annotation_from_tags(cell.get("metadata", {}).get("tags", []))
-
-        if annotation is not None:
-            if annotation.step == SKIP_STEP:
-                current_step = None
-                skipped_cells += 1
+        annotated = any(
+            detect_annotation_full(c.source, ctx) is not None or annotation_from_tags(c.tags) is not None for c in cells
+        )
+        info = SourceInfo(path=str(path), name=path.name, mode="annotated", cells=len(cells))
+        current_step: Optional[str] = None  # sticky state never crosses files
+        if not annotated:
+            inferred = infer_step_from_filename(path) if multi else None
+            if inferred is None or inferred == SKIP_STEP:
+                info.mode = "ignored"
+                sources.append(info)
+                if multi:
+                    reason = "exploration notebook" if inferred == SKIP_STEP else "no annotations and no step keyword in its name"
+                    diagnostics.append(f"{path.name}: ignored ({reason}).")
                 continue
-            current_step = annotation.step
-            if annotation.options:
-                step_options[current_step].update(annotation.options)
-                options.update(annotation.options)
-        elif current_step is None:
-            continue
+            info.mode, info.step, current_step = "filename", inferred, inferred
+            diagnostics.append(f"{path.name}: no annotations; using step '{inferred}' from its file name.")
+        sources.append(info)
 
-        code = extract_code(source, has_inline_annotation, ctx)
-        if any(is_notebook_runtime_line(line) for line in code.splitlines()):
-            stripped_runtime_cells += 1
-        cleaned = clean_code(code)
-        if cleaned:
-            step_blocks[current_step].append(cleaned)
-            cell_map[current_step].append(index)
+        for cell in cells:
+            source = cell.source
+            if not source.strip():
+                continue
+            if all(
+                not line.strip() or re.match(r"^\s*(import\s+mlplant(\s+as\s+\w+)?|from\s+mlplant\s+import\b.*)\s*$", line)
+                for line in source.splitlines()
+            ):
+                continue
+
+            annotation = detect_annotation_full(source, ctx)
+            has_inline_annotation = annotation is not None
+            if annotation is None:
+                annotation = annotation_from_tags(cell.tags)
+
+            if annotation is not None:
+                if annotation.step == SKIP_STEP:
+                    current_step = None
+                    continue
+                current_step = annotation.step
+                if annotation.options:
+                    step_options[current_step].update(annotation.options)
+                    options.update(annotation.options)
+            elif current_step is None:
+                continue
+
+            code = extract_code(source, has_inline_annotation, ctx)
+            if any(is_notebook_runtime_line(line) for line in code.splitlines()):
+                stripped_runtime_cells += 1
+            cleaned = clean_code(code)
+            if cleaned:
+                step_blocks[current_step].append(cleaned)
+                cell_map[current_step].append(f"{path.name}:{cell.index}" if multi else cell.index)
+                if path.name not in step_sources[current_step]:
+                    step_sources[current_step].append(path.name)
 
     consolidated_blocks = {step: "\n\n".join(fragments) for step, fragments in step_blocks.items()}
 
@@ -548,10 +722,12 @@ def parse_notebook(notebook_path: str | Path) -> ParseResult:
 
     return ParseResult(
         blocks=consolidated_blocks,
-        metadata=dict(notebook.metadata),
+        metadata=metadata,
         diagnostics=diagnostics,
         options=options,
         step_options=dict(step_options),
         cell_map=dict(cell_map),
-        notebook_imports=collect_imports(c.source or "" for _, c in code_cells),
+        notebook_imports=collect_imports(c.source for c in all_cells),
+        sources=sources,
+        step_sources=dict(step_sources),
     )
