@@ -1,225 +1,179 @@
 <img width="1200" height="480" alt="mlplant-bg" src="https://github.com/user-attachments/assets/0a0877e1-f6a9-4d98-858f-371a32cb2c2d" />
 
 <hr>
-mlplant is an MLOps framework that converts exploratory Jupyter notebooks into production-ready FastAPI projects using in-cell annotations.
+mlplant turns an annotated Jupyter notebook into a deploy-ready FastAPI project: inference API,
+training pipeline, learned request schema, tests, Docker image, CI and a web UI.
 <hr>
 
 ## Installation
 
 ```bash
-pip install mlplant-cli
+pip install mlplant-cli                # CLI
+pip install "mlplant-cli[runtime]"     # + FastAPI/pandas/scikit-learn to train and serve in the same env
 ```
 
-## How to use
+## 60-second tour
 
-### 1. Annotate your notebook
+```bash
+mlplant init demo.ipynb                          # annotated example notebook (Iris, no download)
+mlplant build demo.ipynb -o api --ui --docker    # generate + train
+mlplant serve api                                # http://127.0.0.1:8000/docs
+```
 
-Place an annotation at the top of each cell to mark it as a pipeline step.
-Four syntax styles are supported — pick whichever fits your workflow:
+```bash
+curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
+  -d '{"sepal length (cm)": 5.1, "sepal width (cm)": 3.5, "petal length (cm)": 1.4, "petal width (cm)": 0.2}'
+# {"prediction":"setosa","probabilities":{"setosa":1.0,"versicolor":0.0,"virginica":0.0},"model":"forest",...}
+```
 
-#### Function call *(recommended)*
+## 1. Annotate your notebook
 
-Valid before any code, reads like a registration call, no errors or warnings:
+Mark the cells; the notebook keeps running exactly as before.
 
 ```python
 import mlplant
 
 mlplant.config()
-LEARNING_RATE = 0.01
-N_ESTIMATORS = 100
-```
+RANDOM_STATE = 42
 
-```python
-mlplant.features()
-X["new_feature"] = X["a"] / X["b"]
-```
+mlplant.load_data(target="price", exclude=["id"])    # options tell mlplant what it can't guess
+df = pd.read_csv("data/houses.csv")
 
-#### Decorator
+mlplant.skip()                                       # exploration: ignored by the build
+df.describe()
 
-Clean decorator syntax, but **only valid immediately before a `def` or `class`**:
+# @mlplant.preprocessing                             # comment form, zero runtime footprint
+df["area"] = df["area"].fillna(100)
 
-```python
-@mlplant.train
+@mlplant.features                                    # decorator: body still runs in the notebook
 def _():
-    model.fit(X_train, y_train)
+    df["area_per_room"] = df["area"] / df["rooms"]
+
+mlplant.features()
+df = pd.get_dummies(df, columns=["city"])            # missing categories are aligned at inference
+
+mlplant.train()                                      # X_train/y_train/X_val/y_val are provided by mlplant;
+model = RandomForestRegressor(random_state=RANDOM_STATE).fit(X_train, y_train)   # split in a skip() cell for notebook use
 ```
 
-```python
-@mlplant.predict
-def predict(data: dict):
-    return model.predict([list(data.values())])[0]
-```
+Every form works: `mlplant.step()`, `mlplant.step`, `@mlplant.step`, `# @mlplant.step`,
+PascalCase (`mlplant.LoadData()`), aliases (`import mlplant as mp`), and cell tags (`mlplant:train`).
 
-#### Expression
+| Step | Generated | Purpose |
+|---|---|---|
+| `config` | `src/config.py` | constants and hyperparameters |
+| `load_data` | `src/data_loader.py` | load the training data (options: `target`, `task`, `exclude`, `features`) |
+| `preprocessing` | `src/preprocessing.py` | cleaning; runs in training **and** in the API |
+| `features` | `src/features.py` | feature engineering; runs in training **and** in the API |
+| `train` | `src/trainer.py` | fit one or more estimators (optional: a baseline is trained otherwise) |
+| `evaluate` | `src/evaluate.py` | extra metrics on the validation split |
+| `predict` | `src/predict.py` | optional custom inference; a typed signature becomes the API contract |
+| `skip` | — | exclude a cell and end the sticky step |
 
-Minimal form — attribute access with no call. Valid anywhere, but Pylance may
-show an "expression value is unused" hint in some configurations:
+Full reference: [docs/annotations.md](docs/annotations.md).
 
-```python
-mlplant.load_data
-df = pd.read_csv("data/train.csv")
-```
-
-#### Comment
-
-Never causes any error or warning, useful when you want zero runtime footprint:
-
-```python
-# @mlplant.preprocessing
-df = df.dropna()
-df["age"] = df["age"].clip(0, 120)
-```
-
----
-
-All styles also accept **PascalCase aliases** (`Config`, `LoadData`, `Train`, etc.):
-
-```python
-mlplant.LoadData()        # same as mlplant.load_data()
-# @Config                 # same as # @mlplant.config
-@mlplant.Train            # same as @mlplant.train (before a function)
-```
-
-> Cells with the same annotation are automatically merged into a single output file.
-> Visual noise (matplotlib, seaborn, print, display) is stripped automatically.
-
-### 2. Build the project
+## 2. Build
 
 ```bash
-# as a direct command (after installation)
-mlplant build my_notebook.ipynb --output ./api --port 8080 --title "My API" --docker
+mlplant build notebook.ipynb [OPTIONS]
 
-# or via python -m (works anywhere)
-python -m mlplant build my_notebook.ipynb --output ./api --docker
+  -o, --output PATH        destination (default ./output)
+  --title TEXT             API title          --api-version TEXT   API version
+  --port INT / --workers INT
+  --docker                 Dockerfile (+ UI build stage), .dockerignore, docker-compose.yml
+  --ui                     React UI (served by the API at "/" once built)
+  --ci github|gitlab       CI pipeline running the generated tests + container smoke test
+  --mlflow                 track runs (falls back to local SQLite when the server is down)
+  --train / --no-train     run train_pipeline.py after generating (default: train)
+  --mode flex|strict       strict fails on any warning
+  --smoke-test             compile + import the generated app
+  -y, --yes                never prompt (CI)
 ```
 
-By default, `build` now also runs `train_pipeline.py` in the generated project,
-so the API starts with ready-to-serve artifacts in `artifacts/`.
+What happens during training:
 
-Data files can stay at the project root (for example `data/train.csv`).
-During auto-training, mlplant keeps reading data from the notebook/project root,
-but all generated pipeline outputs are written under the selected output folder.
+1. `load_data` runs with the notebook folder as working directory, so relative paths work.
+2. The target and task are resolved (option > `target_col`/`TARGET` > common names).
+3. Preprocessing and features run through **one shared function** also used by the API, so there is no train/serve skew.
+4. Data is split (stratified), your estimators are trained, and the best one is selected.
+5. mlplant **probes** which raw columns actually change the model input: those, and only those, become the request schema, with real types, examples, ranges and category choices.
+6. Models, metadata, metrics and the schema are written to `artifacts/`; ML packages are pinned in `requirements.txt`.
 
-With `--mlflow`, if a remote tracking server is unavailable, mlplant
-automatically falls back to local SQLite tracking (no server required),
-stored in `output/artifacts/mlflow.db`.
+## 3. The generated API
 
-To generate files only (without training), use:
+| Endpoint | |
+|---|---|
+| `GET /health` | liveness |
+| `GET /ready` | readiness (503 until the model is loaded) |
+| `GET /info` | model card: task, target, classes, metrics, input contract |
+| `POST /predict` | one record, with class probabilities |
+| `POST /predict/batch` | `{"records": [...]}` |
+| `POST /reload` | reload artifacts after retraining |
+| `GET /docs`, `/redoc` | interactive docs |
+
+Production defaults: env-driven settings, optional `X-API-Key` auth, CORS, GZip,
+request IDs and timing headers, 422/503/500 error mapping, a non-root Docker image
+with a health check, and a pytest suite. See [docs/deployment.md](docs/deployment.md).
+
+```text
+api/
+├── main.py  train_pipeline.py  requirements.txt  requirements-dev.txt  README.md  .env.example
+├── src/      config, data_loader, preprocessing, features, trainer, evaluate,
+│             pipeline, predict, schemas, settings, artifacts, mlplant_runtime
+├── artifacts/models/*.joblib  metadata.json  input_schema.json
+├── tests/test_api.py
+├── Dockerfile  .dockerignore  docker-compose.yml        (--docker)
+├── .github/workflows/mlplant-ci.yaml                     (--ci github)
+└── ui/                                                   (--ui)
+```
+
+## 4. Web UI
+
+`--ui` generates a React 19 + Vite + Tailwind CSS 4 + lucide app that builds its form
+from `GET /info`: number fields with training ranges, selects for categories, switches
+for booleans, a pre-filled real example, probability bars, cURL snippet, model card,
+light/dark theme and API-key support. Responsive down to 375 px.
 
 ```bash
-mlplant build my_notebook.ipynb --output ./api --no-train
+cd api/ui && npm install && npm run dev     # development (proxies the API)
+npm run build                               # production: served by the API at "/"
 ```
 
-### 3. Inspect detected steps
+## Other commands
 
 ```bash
-mlplant inspect my_notebook.ipynb
-
-# or
-python -m mlplant inspect my_notebook.ipynb
+mlplant inspect notebook.ipynb     # steps, cells, style, options and build-time contract
+mlplant doctor notebook.ipynb      # preflight checks (--json, --strict, --export-fixes, --apply)
+mlplant serve ./api --reload       # run a generated project
+mlplant init demo.ipynb            # example notebook
 ```
 
-### 4. Run notebook diagnostics (doctor)
+`doctor` flags missing steps, undeclared targets, notebook magics, absolute paths,
+config cells with I/O, stateful transforms that would behave differently on single
+records, and imports that need manual dependency mapping.
+
+## Configuration file
+
+`mlplant.yaml` next to the notebook provides defaults for `build`:
+
+```yaml
+output: ./api
+title: Churn API
+port: 8080
+docker: true
+ui: true
+ci: github
+plugins: [my_company.mlplant_plugin]   # pre_build / post_step / post_build hooks
+```
+
+## Development
 
 ```bash
-mlplant doctor my_notebook.ipynb
-
-# machine-readable output
-mlplant doctor my_notebook.ipynb --json
-
-# fail CI when warnings/errors exist
-mlplant doctor my_notebook.ipynb --strict
-
-# export fix plan JSON
-mlplant doctor my_notebook.ipynb --export-fixes ./doctor_fixes.json
-
-# merge inferred optional deps into requirements
-mlplant doctor my_notebook.ipynb --write-requirements ./requirements.txt
-
-# combine strict CI with fix-plan export
-mlplant doctor my_notebook.ipynb --strict --export-fixes ./doctor_fixes.json
-
-# preview auto-fixes (dry-run by default)
-mlplant doctor my_notebook.ipynb --apply
-
-# persist auto-fixes (notebook + requirements merge when available)
-mlplant doctor my_notebook.ipynb --apply --no-dry-run
+pip install -e ".[dev]"
+pytest -q                     # unit + end-to-end (build → train → HTTP)
 ```
 
-The doctor command checks common production risks before generation, including:
-
-- missing critical pipeline steps
-- notebook runtime directives (`%...`, `!...`) inside code cells
-- absolute paths that reduce portability
-- third-party imports that may need explicit dependency mapping
-
-Phase 3 doctor extras:
-
-- exports a machine-readable fix plan (`--export-fixes`)
-- can auto-merge inferred optional dependencies into a requirements file (`--write-requirements`)
-- supports safe auto-fixes with dry-run preview (`--apply`, `--dry-run/--no-dry-run`)
-
-## Supported annotations
-
-| Annotation | PascalCase alias | Generated file | Purpose |
-|---|---|---|---|
-| `mlplant.config()` | `mlplant.Config()` | `src/config.py` | Hyperparameters and constants |
-| `mlplant.load_data()` | `mlplant.LoadData()` | `src/data_loader.py` | Data ingestion |
-| `mlplant.preprocessing()` | `mlplant.Preprocessing()` | `src/preprocessing.py` | Cleaning and null handling |
-| `mlplant.features()` | `mlplant.Features()` | `src/features.py` | Feature engineering |
-| `mlplant.train()` | `mlplant.Train()` | `src/trainer.py` | Model training |
-| `mlplant.evaluate()` | `mlplant.Evaluate()` | `src/evaluate.py` | Metrics and evaluation |
-| `mlplant.artifacts()` | `mlplant.Artifacts()` | `src/artifacts.py` | Model serialization |
-| `mlplant.predict()` | `mlplant.Predict()` | `src/predict.py` | Inference (exposed at `/predict`) |
-
-## Build flags
-
-```
-mlplant build <notebook> [OPTIONS]
-
-  --output / -o   Output directory             (default: ./output)
-  --port          Server port                  (default: 8000)
-  --title         Swagger UI title             (default: "mlplant API")
-  --workers       Uvicorn workers              (default: 1)
-  --docker        Generate optimized Dockerfile
-  --mlflow        Inject MLflow tracking into training
-  --ui            Generate React frontend scaffold for inference
-  --train         Run generated train pipeline after build (default)
-  --no-train      Skip training during build
-  --mode          Build safety mode: flex | strict (default: flex)
-  --smoke-test    Run lightweight syntax/import smoke test on generated project
-  --build-report  Generate mlplant_build_report.json (default)
-  --no-build-report  Skip build report generation
-```
-
-## Output layout after build
-
-Generated code is placed in the output folder (`./output` by default):
-
-- `output/main.py`
-- `output/src/*`
-- `output/train_pipeline.py`
-- `output/requirements.txt`
-- `output/predict_request_example.json` (payload blueprint for `/predict`)
-- `output/mlplant_build_report.json` (diagnostics, warnings and inferred decisions)
-- `output/Dockerfile` (when `--docker` is enabled)
-- `output/ui/*` (when `--ui` is enabled)
-
-Pipeline runtime artifacts are also kept in the output folder:
-
-- `output/artifacts/models/*.joblib`
-- `output/artifacts/metadata.json`
-- `output/artifacts/label_encoder.joblib` (when available)
-- `output/artifacts/mlflow.db` (local MLflow SQLite tracking)
-- `output/artifacts/catboost_info/` (CatBoost auxiliary outputs)
-
-When `--ui` is enabled:
-
-```bash
-cd output/ui
-npm install
-npm run dev
-```
-
-The frontend dynamically reads your API OpenAPI schema (`/openapi.json`) and
-builds the predict form from the generated `InputData` contract.
+This project follows Spec-Driven Development with GitHub spec-kit: see
+[docs/sdd.md](docs/sdd.md), the [constitution](.specify/memory/constitution.md)
+and [`specs/`](specs/). Architecture: [docs/architecture.md](docs/architecture.md).
+Changes: [CHANGELOG.md](CHANGELOG.md).

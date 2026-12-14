@@ -1,0 +1,63 @@
+"""settings.py — Runtime configuration from environment variables (12-factor).
+
+| Variable                 | Default            | Meaning                                         |
+|--------------------------|--------------------|-------------------------------------------------|
+| MLPLANT_TITLE            | {{ title }} | API title shown in docs                         |
+| MLPLANT_API_KEY          | (empty → no auth)  | Require ``X-API-Key`` on predict/reload         |
+| MLPLANT_CORS_ORIGINS     | *                  | Comma-separated allowed origins                 |
+| MLPLANT_LOG_LEVEL        | INFO               | Python logging level                            |
+| MLPLANT_MAX_BATCH_SIZE   | 1000               | Max records per ``POST /predict/batch``         |
+| MLPLANT_DOCS_ENABLED     | true               | Serve ``/docs`` and ``/redoc``                  |
+| MLPLANT_ROOT_PATH        | (empty)            | Prefix when served behind a reverse proxy       |
+| MLPLANT_ARTIFACTS_DIR    | ./artifacts        | Where models and metadata are read from         |
+| MLPLANT_MODEL            | (selected model)   | Serve another trained model by name             |
+| HOST / PORT / WORKERS    | 0.0.0.0/{{ port }}/{{ workers }}    | Used by ``python main.py``                      |
+"""
+import os
+from dataclasses import dataclass
+from typing import List
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _list(name: str, default: str) -> List[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+@dataclass(frozen=True)
+class Settings:
+    title: str
+    api_version: str
+    api_key: str
+    cors_origins: List[str]
+    log_level: str
+    max_batch_size: int
+    docs_enabled: bool
+    root_path: str
+    host: str
+    port: int
+    workers: int
+
+
+def load_settings() -> Settings:
+    return Settings(
+        title=os.getenv("MLPLANT_TITLE", {{ title | pyrepr }}),
+        api_version=os.getenv("MLPLANT_API_VERSION", {{ api_version | pyrepr }}),
+        api_key=os.getenv("MLPLANT_API_KEY", "").strip(),
+        cors_origins=_list("MLPLANT_CORS_ORIGINS", "*"),
+        log_level=os.getenv("MLPLANT_LOG_LEVEL", "INFO").upper(),
+        max_batch_size=int(os.getenv("MLPLANT_MAX_BATCH_SIZE", "1000")),
+        docs_enabled=_bool("MLPLANT_DOCS_ENABLED", True),
+        root_path=os.getenv("MLPLANT_ROOT_PATH", ""),
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "{{ port }}")),
+        workers=int(os.getenv("WORKERS", "{{ workers }}")),
+    )
+
+
+settings = load_settings()

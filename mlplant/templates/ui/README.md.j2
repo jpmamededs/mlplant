@@ -1,0 +1,28 @@
+# {{ title }} — web UI
+
+React 19 + Vite + Tailwind CSS 4 + lucide icons. The form is generated from the
+API's `GET /info` contract (field types, examples, category choices, ranges), so
+it follows the model automatically after retraining.
+
+## Develop
+
+```bash
+npm install
+npm run dev            # http://localhost:5173, proxies API calls to http://127.0.0.1:{{ port }}
+```
+
+Start the API in another terminal: `uvicorn main:app --port {{ port }}` (project root).
+Point the proxy elsewhere with `VITE_API_PROXY=http://host:port npm run dev`.
+
+## Build for production
+
+```bash
+npm run build          # writes ui/dist/, served by the API at "/"
+```
+
+The Docker image builds the UI automatically. To call an API on another origin,
+build with `VITE_API_BASE_URL=https://api.example.com npm run build` and allow the
+UI origin in `MLPLANT_CORS_ORIGINS`.
+
+If the API requires a key (`MLPLANT_API_KEY`), set it with the key button in the header;
+it is kept in this browser only.

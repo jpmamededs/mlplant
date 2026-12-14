@@ -17,6 +17,8 @@ env/
 output/
 test_output/
 api/
+.pytest_cache/
+build/
 
 # Environment variables
 .env
@@ -33,3 +35,6 @@ Thumbs.db
 # Other
 assets/
 *.ipynb
+
+.claude/
+.specify/

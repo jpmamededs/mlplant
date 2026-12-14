@@ -1,38 +1,41 @@
 """
-parser.py: Scans notebooks, identifies @mlplant.* decorators, and groups
-cells into pipeline steps.
+parser.py — Reads an annotated notebook and groups its cells into pipeline steps.
 
-Sticky annotation rule:
-    Once a cell declares @mlplant.<step>, every subsequent cell that has
-    NO annotation is automatically assigned to that same step — until a
-    cell with a DIFFERENT @mlplant.<step> is encountered.
+Annotation detection is AST based, so every form below is understood, with or
+without keyword options::
 
-    @mlplant.config   <- step = config
-    def _(): ...
+    mlplant.load_data(target="species")   mp.train()            (import mlplant as mp)
+    @mlplant.train                        @mlplant.load_data(target="y")
+    mlplant.features                      # @mlplant.preprocessing
+    Config() / @Config / # @Config        train()               (from mlplant import train)
 
-    X = df[...]       <- no annotation → still config
-    y = df['target']  <- no annotation → still config
+A cell can also be annotated through Jupyter cell tags: ``mlplant:train``,
+``mlplant-train`` or ``mlplant:skip``.
 
-    @mlplant.train    <- step changes to train
-    def _(): ...
+Sticky rule:
+    A cell without an annotation inherits the step of the last annotated cell.
+    ``mlplant.skip()`` excludes its cell *and* ends the sticky step, so
+    exploratory cells after it are ignored until the next annotation.
 
-Cell extraction rules:
-    - `def _():` (anonymous wrapper) → body is extracted and dedented.
-    - `def <name>(...):` (named function) → the full function is kept as-is.
-    - No wrapper function → raw code (minus decorator line) is kept.
+Extraction rules:
+    - ``def _():`` (anonymous wrapper) → its body is inlined and dedented.
+    - ``def name(...):``                 → kept as a real function.
+    - anything else                      → kept as-is (minus annotation lines).
 """
 
 from __future__ import annotations
 
+import ast
 import re
 import textwrap
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import nbformat
 
-# Pipeline steps recognized by the framework, in order.
+# Pipeline steps recognized by the framework, in execution order.
 PIPELINE_ANNOTATIONS = [
     "config",
     "load_data",
@@ -44,6 +47,9 @@ PIPELINE_ANNOTATIONS = [
     "predict",
 ]
 
+SKIP_STEP = "skip"
+_ALL_STEPS = set(PIPELINE_ANNOTATIONS) | {SKIP_STEP}
+
 # PascalCase aliases → canonical step name.
 PASCAL_TO_STEP: Dict[str, str] = {
     "Config": "config",
@@ -54,60 +60,175 @@ PASCAL_TO_STEP: Dict[str, str] = {
     "Evaluate": "evaluate",
     "Artifacts": "artifacts",
     "Predict": "predict",
+    "Skip": "skip",
 }
 
-_PASCAL_ALT = "|".join(PASCAL_TO_STEP)
-
-# Supported annotation forms (each tuple: pattern, is_pascal_capture):
-#   mlplant.step()  |  mlplant.step  |  @mlplant.step  |  # @mlplant.step
-#   Config()        |  Config        |  @Config        |  # @Config
-_ANNOT_PATTERNS: List[Tuple[re.Pattern, bool]] = [
-    (re.compile(r"^@?mlplant\.(\w+)\s*\(\s*\)\s*$"), False),       # mlplant.step()  ← preferred
-    (re.compile(r"^@?mlplant\.(\w+)\s*$"), False),                  # mlplant.step / @mlplant.step
-    (re.compile(r"^#\s*@?mlplant\.(\w+)\s*$"), False),              # # @mlplant.step
-    (re.compile(rf"^@?({_PASCAL_ALT})\s*\(\s*\)\s*$"), True),       # Config()
-    (re.compile(rf"^@?({_PASCAL_ALT})\s*$"), True),                  # Config / @Config
-    (re.compile(rf"^#\s*@?({_PASCAL_ALT})\s*$"), True),             # # @Config
-]
+# Options accepted inside annotation calls, e.g. mlplant.load_data(target="y").
+KNOWN_OPTIONS = {"target", "task", "features", "exclude", "name"}
 
 
-def _match_annotation_line(line: str) -> Optional[str]:
-    """Return canonical step name if *line* is an annotation, else None."""
-    stripped = line.strip()
-    for pattern, _is_pascal in _ANNOT_PATTERNS:
-        m = pattern.match(stripped)
-        if m:
-            name = m.group(1)
-            # Always try PASCAL_TO_STEP so mlplant.Features() and # @Config both resolve
-            step = PASCAL_TO_STEP.get(name, name)
-            if step in PIPELINE_ANNOTATIONS:
-                return step
+@dataclass(frozen=True)
+class Annotation:
+    step: str
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AnnotationContext:
+    """Names that refer to mlplant in this notebook (module aliases + imported markers)."""
+
+    module_aliases: Set[str] = field(default_factory=lambda: {"mlplant"})
+    imported_markers: Dict[str, str] = field(default_factory=dict)  # local name -> step
+
+    @classmethod
+    def from_sources(cls, sources: Iterable[str]) -> "AnnotationContext":
+        ctx = cls()
+        for source in sources:
+            for line in source.splitlines():
+                m = re.match(r"^\s*import\s+mlplant\s+as\s+(\w+)\s*$", line)
+                if m:
+                    ctx.module_aliases.add(m.group(1))
+                    continue
+                m = re.match(r"^\s*from\s+mlplant\s+import\s+(.+)$", line)
+                if m:
+                    names = m.group(1).strip().strip("()")
+                    for part in names.split(","):
+                        bits = part.strip().split()
+                        if not bits:
+                            continue
+                        original = bits[0]
+                        local = bits[2] if len(bits) == 3 and bits[1] == "as" else original
+                        step = PASCAL_TO_STEP.get(original, original)
+                        if step in _ALL_STEPS:
+                            ctx.imported_markers[local] = step
+        return ctx
+
+
+_DEFAULT_CTX = AnnotationContext()
+
+
+def _resolve_marker(node: ast.AST, ctx: AnnotationContext) -> Optional[str]:
+    """Return the step for ``mlplant.step`` / ``Step`` / imported marker names."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        if node.value.id in ctx.module_aliases:
+            step = PASCAL_TO_STEP.get(node.attr, node.attr)
+            return step if step in _ALL_STEPS else None
+        return None
+    if isinstance(node, ast.Name):
+        if node.id in ctx.imported_markers:
+            return ctx.imported_markers[node.id]
+        return PASCAL_TO_STEP.get(node.id)
     return None
 
 
-def is_annotation_line(line: str) -> bool:
-    return _match_annotation_line(line) is not None
+def parse_annotation(line: str, ctx: Optional[AnnotationContext] = None) -> Optional[Annotation]:
+    """Return the :class:`Annotation` if *line* is an mlplant marker line, else None."""
+    ctx = ctx or _DEFAULT_CTX
+    text = line.strip()
+    if not text:
+        return None
 
-# Matches an anonymous wrapper:  def _():  or  async def _():
-_ANON_DEF = re.compile(r"^\s*(async\s+)?def\s+_\s*\(")
+    from_comment = False
+    if text.startswith("#"):
+        from_comment = True
+        text = text.lstrip("#").strip()
 
-# Matches any function definition
-_ANY_DEF = re.compile(r"^\s*(async\s+)?def\s+\w+\s*\(")
+    had_at = text.startswith("@")
+    if had_at:
+        text = text[1:].strip()
 
-# Visual-only code patterns stripped during extraction.
+    candidates = list(ctx.module_aliases) + list(PASCAL_TO_STEP) + list(ctx.imported_markers)
+    if not any(name in text for name in candidates):
+        return None
+
+    try:
+        expr = ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return None
+
+    call_keywords: List[ast.keyword] = []
+    if isinstance(expr, ast.Call):
+        if expr.args:
+            return None
+        call_keywords = list(expr.keywords)
+        target = expr.func
+    else:
+        target = expr
+
+    step = _resolve_marker(target, ctx)
+    if step is None:
+        return None
+
+    # A comment such as "# Features" is prose, not an annotation: bare
+    # PascalCase names inside comments need the explicit "@" prefix.
+    if from_comment and isinstance(target, ast.Name) and not had_at and not call_keywords:
+        if target.id in PASCAL_TO_STEP and target.id not in ctx.imported_markers:
+            return None
+
+    options: Dict[str, Any] = {}
+    for kw in call_keywords:
+        if kw.arg is None or kw.arg not in KNOWN_OPTIONS:
+            continue
+        try:
+            options[kw.arg] = ast.literal_eval(kw.value)
+        except (ValueError, SyntaxError):
+            continue
+    return Annotation(step=step, options=options)
+
+
+def _match_annotation_line(line: str, ctx: Optional[AnnotationContext] = None) -> Optional[str]:
+    annotation = parse_annotation(line, ctx)
+    return annotation.step if annotation else None
+
+
+def is_annotation_line(line: str, ctx: Optional[AnnotationContext] = None) -> bool:
+    return parse_annotation(line, ctx) is not None
+
+
+def detect_annotation(code: str, ctx: Optional[AnnotationContext] = None) -> Optional[str]:
+    """Return the step name if any line of the cell is a recognised annotation."""
+    found = detect_annotation_full(code, ctx)
+    return found.step if found else None
+
+
+def detect_annotation_full(code: str, ctx: Optional[AnnotationContext] = None) -> Optional[Annotation]:
+    for line in code.splitlines():
+        annotation = parse_annotation(line, ctx)
+        if annotation is not None:
+            return annotation
+    return None
+
+
+def annotation_from_tags(tags: Iterable[str]) -> Optional[Annotation]:
+    """Map Jupyter cell tags such as ``mlplant:train`` / ``mlplant-train`` to a step."""
+    for tag in tags or []:
+        m = re.fullmatch(r"mlplant[:\-_.](\w+)", str(tag).strip())
+        if m:
+            step = PASCAL_TO_STEP.get(m.group(1), m.group(1).lower())
+            if step in _ALL_STEPS:
+                return Annotation(step=step)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Noise removal
+# ---------------------------------------------------------------------------
+
+# Visual-only statements stripped during extraction (matched on a statement's first line).
 NOISE_PATTERNS = [
-    re.compile(r"^\s*(import\s+(matplotlib|seaborn|plotly)|from\s+(matplotlib|seaborn|plotly))"),
-    re.compile(r"^\s*import\s+mlplant\s*$"),                          # mlplant import in mixed cells
-    re.compile(r"^\s*(plt\.|sns\.|fig\s*[,.]|ax\s*[,.=]|plt\.show|plt\.savefig)"),
-    re.compile(r"^\s*ax\."),                                          # ax.set_title(), ax.tick_params(), etc.
-    re.compile(r"^\s*\w*[Dd]isplay\.from_"),                          # sklearn display objects
+    re.compile(r"^\s*(import\s+(matplotlib|seaborn|plotly|IPython)|from\s+(matplotlib|seaborn|plotly|IPython))"),
+    re.compile(r"^\s*import\s+mlplant(\s+as\s+\w+)?\s*$"),
+    re.compile(r"^\s*from\s+mlplant\s+import\b"),
+    re.compile(r"^\s*(plt\.|sns\.|px\.|fig\s*[,.=]|ax\s*[,.=]|axes\s*[,.=\[])"),
+    re.compile(r"^\s*ax\w*\[?.*\]?\.(set|plot|bar|hist|scatter|tick|legend|axis|text|annotate)"),
+    re.compile(r"^\s*\w*[Dd]isplay\.from_"),
     re.compile(r"^\s*display\s*\("),
     re.compile(r"^\s*print\s*\("),
-    # Standalone EDA display calls (unassigned — result is only displayed in Jupyter)
-    re.compile(r"^\s*[\w\[\].'\"]+\.(?:hist|head|tail|describe|info|boxplot|isnull|isna)\s*\("),
+    # Standalone EDA calls whose result is only displayed in Jupyter
+    re.compile(r"^\s*[\w\[\].'\"]+\.(?:hist|head|tail|describe|info|boxplot|isnull|isna|plot|sample|nunique|unique)\s*\("),
     re.compile(r"^\s*[\w\[\].'\"]+\.value_counts\s*\("),
-    re.compile(r"^\s*[\w\[\].'\"]+(?:\.[\w]+\([^)]*\))+\.(?:corr|head|tail|describe)\s*\("),
-    re.compile(r"^\s*pd\.(?:Series|DataFrame)\s*\(.*\)\."),           # pd.Series(...).sort_values() etc.
+    re.compile(r"^\s*[\w\[\].'\"]+(?:\.[\w]+\([^)]*\))+\.(?:corr|head|tail|describe|sum|mean)\s*\(\s*\)\s*$"),
+    re.compile(r"^\s*pd\.(?:Series|DataFrame)\s*\(.*\)\."),
 ]
 
 # Notebook runtime directives that are valid in Jupyter but invalid in plain Python.
@@ -115,6 +236,11 @@ NOTEBOOK_RUNTIME_PATTERNS = [
     re.compile(r"^\s*%{1,2}\w+"),
     re.compile(r"^\s*!"),
 ]
+
+_COMPOUND = (
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For, ast.AsyncFor,
+    ast.While, ast.If, ast.With, ast.AsyncWith, ast.Try,
+) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ()) + ((ast.Match,) if hasattr(ast, "Match") else ())
 
 
 def is_noise_line(line: str) -> bool:
@@ -125,198 +251,271 @@ def is_notebook_runtime_line(line: str) -> bool:
     return any(p.match(line) for p in NOTEBOOK_RUNTIME_PATTERNS)
 
 
-def clean_code(code: str) -> str:
-    """Remove visual-noise statements from *code*.
+def _is_display_only(node: ast.stmt) -> bool:
+    """A bare ``df`` / ``df.shape`` / ``df['a']`` at statement level only displays output."""
+    return isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript, ast.Compare))
 
-    Uses AST-level filtering so that multi-line display calls (e.g.
-    ConfusionMatrixDisplay.from_predictions(...)) are removed in full,
-    not just their first line. Falls back to line-by-line on SyntaxError.
+
+def _iter_statement_lists(tree: ast.AST):
+    for node in ast.walk(tree):
+        for attr in ("body", "orelse", "finalbody"):
+            value = getattr(node, attr, None)
+            if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                yield value
+        for handler in getattr(node, "handlers", []) or []:
+            yield handler.body
+        for case in getattr(node, "cases", []) or []:
+            yield case.body
+
+
+def clean_code(code: str) -> str:
+    """Remove visual-noise statements and notebook magics from *code*.
+
+    Works on whole statements (via the AST), so multi-line calls are removed in
+    full, and a removed statement that was the only one in its block is replaced
+    by ``pass`` — the result always stays valid Python when the input was.
     """
     if not code.strip():
-        return code
+        return code.strip()
+
+    lines = code.splitlines()
+    # Magics/shell lines are not Python: blank them before parsing.
+    lines = ["" if is_notebook_runtime_line(line) else line for line in lines]
+    source = "\n".join(lines)
 
     try:
-        import ast as _ast
-        tree = _ast.parse(code)
-        lines = code.splitlines(keepends=True)
-
-        # Mark all lines belonging to expression statements whose first line is noise
-        noise_linenos: set = set()
-        for node in tree.body:
-            if isinstance(node, _ast.Expr):
-                first = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
-                if is_noise_line(first) or is_notebook_runtime_line(first):
-                    noise_linenos.update(range(node.lineno, node.end_lineno + 1))
-
-        cleaned = [
-            line for i, line in enumerate(lines, 1)
-            if i not in noise_linenos and not is_noise_line(line) and not is_notebook_runtime_line(line)
-        ]
-        return "".join(cleaned).strip()
-
+        tree = ast.parse(source)
     except SyntaxError:
-        cleaned = [
-            line for line in code.splitlines()
-            if not is_noise_line(line) and not is_notebook_runtime_line(line)
-        ]
+        cleaned = [line for line in lines if not is_noise_line(line)]
         return "\n".join(cleaned).strip()
+
+    remove: Dict[int, Tuple[int, int, int]] = {}  # start line -> (end line, col, keep_pass)
+    for body in _iter_statement_lists(tree):
+        noisy = []
+        for node in body:
+            if isinstance(node, _COMPOUND):
+                continue
+            first = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
+            if is_noise_line(first) or _is_display_only(node):
+                noisy.append(node)
+        if not noisy:
+            continue
+        everything_removed = len(noisy) == len(body)
+        for idx, node in enumerate(noisy):
+            needs_pass = everything_removed and idx == 0 and node.col_offset > 0
+            remove[node.lineno] = (node.end_lineno or node.lineno, node.col_offset, int(needs_pass))
+
+    out: List[str] = []
+    skip_until = 0
+    for number, line in enumerate(lines, 1):
+        if number <= skip_until:
+            continue
+        if number in remove:
+            end, col, keep_pass = remove[number]
+            skip_until = end
+            if keep_pass:
+                out.append(" " * col + "pass")
+            continue
+        out.append(line)
+
+    # Collapse runs of blank lines left behind by removals.
+    text = "\n".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def split_module_body(code: str) -> tuple:
     """Split *code* into (module_defs, body_statements).
 
-    Top-level ``def`` / ``async def`` / ``class`` nodes are returned as
-    *module_defs* — they must live at module scope, not inside a wrapper
-    function.  Everything else is returned as *body_statements* and can be
-    safely indented inside the template's wrapper function.
-
+    Top-level ``def`` / ``class`` / ``import`` nodes are hoisted to module scope;
+    everything else can be safely indented inside a template's wrapper function.
     Falls back to ("", code) when the source cannot be parsed.
     """
     if not code.strip():
         return "", ""
     try:
-        import ast as _ast
-        tree = _ast.parse(code)
+        tree = ast.parse(code)
     except SyntaxError:
         return "", code
 
     lines = code.splitlines()
-    module_parts: List[str] = []
+    imports: List[str] = []
+    definitions: List[str] = []
     body_parts: List[str] = []
 
     for node in tree.body:
-        node_lines = lines[node.lineno - 1: node.end_lineno]
-        chunk = "\n".join(node_lines)
-        # Hoist functions, classes, and imports to module scope
-        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef,
-                              _ast.Import, _ast.ImportFrom)):
-            module_parts.append(chunk)
+        start = node.lineno
+        decorators = getattr(node, "decorator_list", None) or []
+        if decorators:
+            start = min(start, min(d.lineno for d in decorators))
+        chunk = "\n".join(lines[start - 1: node.end_lineno])
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if chunk not in imports:
+                imports.append(chunk)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            definitions.append(chunk)
         else:
             body_parts.append(chunk)
 
-    return "\n\n".join(module_parts), "\n".join(body_parts)
+    module_parts = (["\n".join(imports)] if imports else []) + definitions
+    return "\n\n\n".join(module_parts), "\n".join(body_parts)
 
 
-def detect_annotation(code: str) -> Optional[str]:
-    """Return the step name if any line in the cell is a recognised annotation."""
-    for line in code.splitlines():
-        step = _match_annotation_line(line)
-        if step is not None:
-            return step
-    return None
+# ---------------------------------------------------------------------------
+# Cell extraction
+# ---------------------------------------------------------------------------
+
+_ANON_CALL = re.compile(r"^\s*_\s*\(\s*\)\s*$")
 
 
-def extract_code(source: str, has_annotation: bool) -> str:
-    """
-    Extract the meaningful code from a cell.
+def _inline_anonymous_wrappers(code: str) -> str:
+    """Replace every top-level ``def _():`` with its dedented body."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
 
-    - If the cell has an annotation and uses `def _():` as a wrapper,
-      the body is extracted and dedented (the wrapper is discarded).
-    - If the cell has an annotation and uses a NAMED function (e.g. `def predict(...)`),
-      the full function is preserved as-is (only the decorator line is removed).
-    - If the cell has no annotation (sticky step), the raw code is kept.
+    lines = code.splitlines()
+    wrappers = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_"
+    ]
+    if not wrappers:
+        return code
+
+    out: List[str] = []
+    cursor = 1
+    for node in wrappers:
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        out.extend(lines[cursor - 1: start - 1])
+        body_start = node.body[0].lineno
+        # Keep a docstring-free body; dedent relative to the def.
+        body_lines = lines[body_start - 1: node.end_lineno]
+        if isinstance(node.body[0], ast.Expr) and isinstance(getattr(node.body[0], "value", None), ast.Constant) \
+                and isinstance(node.body[0].value.value, str) and len(node.body) > 1:
+            body_lines = lines[node.body[1].lineno - 1: node.end_lineno]
+        out.extend(textwrap.dedent("\n".join(body_lines)).splitlines())
+        cursor = node.end_lineno + 1
+    out.extend(lines[cursor - 1:])
+    return "\n".join(line for line in out if not _ANON_CALL.match(line))
+
+
+def extract_code(source: str, has_annotation: bool, ctx: Optional[AnnotationContext] = None) -> str:
+    """Extract the meaningful code from a cell.
+
+    Annotation lines are removed, anonymous ``def _():`` wrappers are inlined and
+    named functions are preserved verbatim.
     """
     if not has_annotation:
         return source.strip()
 
-    # Remove annotation lines in all supported forms
-    lines_without_decorator = [
-        line for line in source.splitlines()
-        if not is_annotation_line(line)
-    ]
-    code_no_decorator = "\n".join(lines_without_decorator).strip()
+    kept = [line for line in source.splitlines() if not is_annotation_line(line, ctx)]
+    code = "\n".join(kept).strip("\n")
+    code = textwrap.dedent(code)
+    return _inline_anonymous_wrappers(code).strip()
 
-    # Find the first function definition
-    def_index: Optional[int] = None
-    for i, line in enumerate(lines_without_decorator):
-        if _ANY_DEF.match(line):
-            def_index = i
-            break
 
-    if def_index is not None:
-        def_line = lines_without_decorator[def_index]
-        if _ANON_DEF.match(def_line):
-            # Anonymous wrapper → extract and dedent the body
-            body_lines = lines_without_decorator[def_index + 1:]
-            return textwrap.dedent("\n".join(body_lines)).strip()
-        else:
-            # Named function → keep whole function
-            return code_no_decorator
-
-    # No wrapper function at all → return code minus the decorator line
-    return code_no_decorator
-
+# ---------------------------------------------------------------------------
+# Notebook parsing
+# ---------------------------------------------------------------------------
 
 class ParseResult:
-    """Notebook analysis output: {step -> consolidated code}."""
+    """Notebook analysis output: ``{step -> consolidated code}`` plus metadata."""
 
-    def __init__(self, blocks: Dict[str, str], metadata: Dict, diagnostics: Optional[List[str]] = None):
+    def __init__(
+        self,
+        blocks: Dict[str, str],
+        metadata: Dict,
+        diagnostics: Optional[List[str]] = None,
+        options: Optional[Dict[str, Any]] = None,
+        step_options: Optional[Dict[str, Dict[str, Any]]] = None,
+        cell_map: Optional[Dict[str, List[int]]] = None,
+    ):
         self.blocks = blocks
         self.metadata = metadata
         self.diagnostics = diagnostics or []
-        self.detected_steps: List[str] = [
-            step for step in PIPELINE_ANNOTATIONS if step in blocks
-        ]
+        self.options: Dict[str, Any] = options or {}
+        self.step_options: Dict[str, Dict[str, Any]] = step_options or {}
+        self.cell_map: Dict[str, List[int]] = cell_map or {}
+        self.detected_steps: List[str] = [step for step in PIPELINE_ANNOTATIONS if step in blocks]
 
     def __repr__(self) -> str:
-        return f"ParseResult(steps={self.detected_steps})"
+        return f"ParseResult(steps={self.detected_steps}, options={self.options})"
 
 
 def parse_notebook(notebook_path: str | Path) -> ParseResult:
-    """
-    Read notebook cells and return consolidated code grouped by pipeline step.
-
-    Uses sticky annotation: cells without @mlplant.* are assigned to the
-    last active step declared by a previous cell.
-    """
+    """Read notebook cells and return consolidated code grouped by pipeline step."""
     path = Path(notebook_path)
     if not path.exists():
         raise FileNotFoundError(f"Notebook not found: {path}")
 
     notebook = nbformat.read(str(path), as_version=4)
+    code_cells = [(i, c) for i, c in enumerate(notebook.cells) if c.cell_type == "code"]
+    ctx = AnnotationContext.from_sources(c.source for _, c in code_cells)
+
     step_blocks: Dict[str, List[str]] = defaultdict(list)
-    current_step: Optional[str] = None  # sticky state
+    cell_map: Dict[str, List[int]] = defaultdict(list)
+    step_options: Dict[str, Dict[str, Any]] = defaultdict(dict)
+    options: Dict[str, Any] = {}
+    current_step: Optional[str] = None
     diagnostics: List[str] = []
     stripped_runtime_cells = 0
+    skipped_cells = 0
 
-    for cell in notebook.cells:
-        if cell.cell_type != "code":
+    for index, cell in code_cells:
+        source = cell.source or ""
+        if not source.strip():
             continue
 
-        source = cell.source
-
-        # Skip cells that only import mlplant itself
-        if re.fullmatch(r"\s*import\s+mlplant\s*", source.strip()):
+        # Cells that only import mlplant carry no pipeline code.
+        if all(
+            not line.strip() or re.match(r"^\s*(import\s+mlplant(\s+as\s+\w+)?|from\s+mlplant\s+import\b.*)\s*$", line)
+            for line in source.splitlines()
+        ):
             continue
 
-        annotation = detect_annotation(source)
-        has_annotation = annotation is not None
+        annotation = detect_annotation_full(source, ctx)
+        has_inline_annotation = annotation is not None
+        if annotation is None:
+            annotation = annotation_from_tags(cell.get("metadata", {}).get("tags", []))
 
-        if has_annotation:
-            current_step = annotation  # update sticky state
+        if annotation is not None:
+            if annotation.step == SKIP_STEP:
+                current_step = None
+                skipped_cells += 1
+                continue
+            current_step = annotation.step
+            if annotation.options:
+                step_options[current_step].update(annotation.options)
+                options.update(annotation.options)
         elif current_step is None:
-            continue  # no active step yet, skip
+            continue
 
-        active_step = current_step
-        code = extract_code(source, has_annotation)
+        code = extract_code(source, has_inline_annotation, ctx)
         if any(is_notebook_runtime_line(line) for line in code.splitlines()):
             stripped_runtime_cells += 1
         cleaned = clean_code(code)
         if cleaned:
-            step_blocks[active_step].append(cleaned)
+            step_blocks[current_step].append(cleaned)
+            cell_map[current_step].append(index)
 
-    consolidated_blocks: Dict[str, str] = {
-        step: "\n\n".join(fragments)
-        for step, fragments in step_blocks.items()
-    }
+    consolidated_blocks = {step: "\n\n".join(fragments) for step, fragments in step_blocks.items()}
 
     if stripped_runtime_cells:
         diagnostics.append(
             f"Notebook runtime directives (%/! lines) were removed from {stripped_runtime_cells} cell(s)."
         )
+    for step, code in consolidated_blocks.items():
+        try:
+            ast.parse(code)
+        except SyntaxError as exc:
+            diagnostics.append(f"Step '{step}' does not parse as Python after extraction: {exc.msg} (line {exc.lineno}).")
 
     return ParseResult(
         blocks=consolidated_blocks,
         metadata=dict(notebook.metadata),
         diagnostics=diagnostics,
+        options=options,
+        step_options=dict(step_options),
+        cell_map=dict(cell_map),
     )

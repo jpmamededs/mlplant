@@ -12,7 +12,8 @@ from typing import Dict, List, Set
 
 import nbformat
 
-from mlplant.parser import detect_annotation, parse_notebook
+from mlplant.deps import BASE_IMPORT_ROOTS, MODULE_REQUIREMENTS
+from mlplant.parser import AnnotationContext, detect_annotation, parse_notebook
 
 
 @dataclass
@@ -23,42 +24,18 @@ class DoctorIssue:
     hint: str
 
 
-_BASE_IMPORT_ROOTS: Set[str] = {
-    "mlplant",
-    "fastapi",
-    "uvicorn",
-    "pydantic",
-    "joblib",
-    "pandas",
-    "sklearn",
-    "numpy",
-    "mlflow",
-}
-
-_OPTIONAL_IMPORT_TO_PACKAGE: Dict[str, str] = {
-    "xgboost": "xgboost>=2.0",
-    "catboost": "catboost>=1.2",
-    "lightgbm": "lightgbm>=4.3",
-    "imblearn": "imbalanced-learn>=0.12",
-    "imbalanced_learn": "imbalanced-learn>=0.12",
-    "category_encoders": "category-encoders>=2.6",
-    "feature_engine": "feature-engine>=1.8",
-    "optuna": "optuna>=3.6",
-    "shap": "shap>=0.45",
-    "scipy": "scipy>=1.11",
-    "statsmodels": "statsmodels>=0.14",
-    "tensorflow": "tensorflow>=2.16",
-    "torch": "torch>=2.2",
-    "polars": "polars>=1.0",
-    "pyarrow": "pyarrow>=16.0",
-}
+_BASE_IMPORT_ROOTS: Set[str] = BASE_IMPORT_ROOTS
+_OPTIONAL_IMPORT_TO_PACKAGE: Dict[str, str] = MODULE_REQUIREMENTS
 
 _RUNTIME_RE = re.compile(r"^\s*(%{1,2}\w+|!)")
 _INSTALL_RE = re.compile(r"^\s*(?:!|%{1,2})(?:pip|conda|mamba|apt|brew)\b", re.IGNORECASE)
 _PLAIN_INSTALL_RE = re.compile(r"^\s*(?:pip|conda|mamba|apt|brew)\s+install\b", re.IGNORECASE)
-_WINDOWS_ABS_RE = re.compile(r"[A-Za-z]:[\\/][^\n'\"]+")
-_UNIX_ABS_RE = re.compile(r"(^|[\s(=])/[\w./-]+")
-_CORE_STEP_ORDER = ["load_data", "train", "predict"]
+_ABS_PATH_RE = re.compile(r"""['"](?:[A-Za-z]:[\\/]|/(?:home|Users|mnt|data|tmp|var|opt|content|kaggle)\b)""")
+_IO_CALL_RE = re.compile(r"\b(read_csv|read_parquet|read_excel|read_json|read_sql|open|urlopen|requests\.\w+)\s*\(")
+_STATEFUL_RE = re.compile(r"(\.fillna\([^)]*\.(mean|median|mode)\(|\bfit_transform\(|\.fit\()")
+_TARGET_DECL_RE = re.compile(r"\b(target_col|TARGET_COL|target_column|TARGET)\s*=")
+_SPLIT_RE = re.compile(r"\btrain_test_split\b")
+_CORE_STEP_ORDER = ["load_data"]
 
 
 def _collect_import_roots(code: str) -> Set[str]:
@@ -101,6 +78,7 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
     notebook = nbformat.read(str(path), as_version=4)
     parse_result = parse_notebook(path)
 
+    ctx = AnnotationContext.from_sources(c.source or "" for c in notebook.cells if c.cell_type == "code")
     step_sequence: List[str] = []
     runtime_lines = 0
     install_lines = 0
@@ -119,7 +97,7 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
             if _PLAIN_INSTALL_RE.match(line):
                 plain_install_lines += 1
 
-        step = detect_annotation(source)
+        step = detect_annotation(source, ctx)
         if step is not None:
             step_sequence.append(step)
 
@@ -157,13 +135,13 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
             )
         )
 
-    if parse_result.detected_steps and "predict" not in parse_result.detected_steps:
+    if parse_result.detected_steps and "train" not in parse_result.detected_steps:
         issues.append(
             DoctorIssue(
-                severity="warning",
-                code="missing_predict_step",
-                message="No predict step was detected.",
-                hint="Define a predict step to ensure production inference behavior is explicit.",
+                severity="info",
+                code="missing_train_step",
+                message="No train step was detected; a baseline model (imputation + one-hot + gradient boosting) will be trained.",
+                hint="Annotate your training cell with mlplant.train() to use your own estimator.",
             )
         )
 
@@ -207,7 +185,7 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
             )
         )
 
-    if combined_code and (_WINDOWS_ABS_RE.search(combined_code) or _UNIX_ABS_RE.search(combined_code)):
+    if combined_code and _ABS_PATH_RE.search(combined_code):
         issues.append(
             DoctorIssue(
                 severity="warning",
@@ -216,6 +194,52 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
                 hint="Prefer relative paths to keep generated projects portable.",
             )
         )
+
+    blocks = parse_result.blocks
+    options = getattr(parse_result, "options", {}) or {}
+
+    if "load_data" in blocks and not options.get("target") and not _TARGET_DECL_RE.search(
+        blocks.get("load_data", "") + "\n" + blocks.get("config", "")
+    ):
+        issues.append(
+            DoctorIssue(
+                severity="info",
+                code="target_not_declared",
+                message="The target column is not declared; mlplant will guess it from common names (target, label, class...).",
+                hint="Declare it explicitly: mlplant.load_data(target='<column>').",
+            )
+        )
+
+    if _IO_CALL_RE.search(blocks.get("config", "")):
+        issues.append(
+            DoctorIssue(
+                severity="warning",
+                code="config_has_side_effects",
+                message="The config step reads files or the network; config.py is imported by the API at startup.",
+                hint="Keep config cells to constants and move data loading to mlplant.load_data().",
+            )
+        )
+
+    for step in ("preprocessing", "features"):
+        if _STATEFUL_RE.search(blocks.get(step, "")):
+            issues.append(
+                DoctorIssue(
+                    severity="info",
+                    code="stateful_transform",
+                    message=f"The {step} step fits statistics on the data (fillna(mean/median), fit_transform...). "
+                    "At inference it runs on single records, so those statistics would differ.",
+                    hint="Move scalers/imputers/encoders into an sklearn Pipeline inside the train step.",
+                )
+            )
+        if _SPLIT_RE.search(blocks.get(step, "")):
+            issues.append(
+                DoctorIssue(
+                    severity="info",
+                    code="split_in_transform_step",
+                    message=f"train_test_split found in the {step} step; mlplant removes it and performs the split itself.",
+                    hint="Put notebook-only split code in a cell marked mlplant.skip().",
+                )
+            )
 
     if unknown_third_party:
         issues.append(
@@ -251,9 +275,7 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
 
 def build_fix_plan(detected_steps: List[str], inferred_optional: List[str], unknown_third_party: List[str]) -> dict:
     """Return actionable, machine-readable remediation suggestions."""
-    missing_steps = [
-        step for step in ("load_data", "train", "predict") if step not in detected_steps
-    ]
+    missing_steps = [step for step in _CORE_STEP_ORDER if step not in detected_steps]
 
     actions: List[dict] = []
     if missing_steps:
@@ -298,9 +320,10 @@ def _step_stub_source(step: str) -> str:
             [
                 "import mlplant",
                 "",
-                "mlplant.load_data()",
-                "train_df = ...",
-                "target_col = \"target\"",
+                "mlplant.load_data(target=\"target\")  # TODO: set your target column",
+                "import pandas as pd",
+                "",
+                "df = pd.read_csv(\"data/train.csv\")  # TODO: path relative to this notebook",
             ]
         )
 

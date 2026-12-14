@@ -1,0 +1,13 @@
+# Copy to .env and adjust. Read by `uvicorn main:app --env-file .env` and docker compose.
+MLPLANT_TITLE={{ title }}
+# Require an X-API-Key header on /predict, /predict/batch and /reload (empty = open)
+MLPLANT_API_KEY=
+# Comma-separated list of allowed browser origins
+MLPLANT_CORS_ORIGINS=*
+MLPLANT_LOG_LEVEL=INFO
+MLPLANT_MAX_BATCH_SIZE=1000
+MLPLANT_DOCS_ENABLED=true
+# Set when served under a path prefix behind a proxy, e.g. /ml
+MLPLANT_ROOT_PATH=
+PORT={{ port }}
+WORKERS={{ workers }}

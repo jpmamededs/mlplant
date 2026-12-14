@@ -1,35 +1,42 @@
-"""evaluate.py — Model evaluation."""
+"""evaluate.py — Model evaluation (from the notebook's evaluate step).
 
+Called by train_pipeline.py on the validation split. Return a dict of metrics,
+or leave numeric variables (accuracy, f1, rmse, ...) in the namespace.
+Built-in metrics are always computed in addition to these.
+"""
 from typing import Any, Dict
-{% if 'config' in detected_steps %}
-from config import *
-{% endif %}
+
+from config import *  # noqa: F401,F403
 {% if module_code %}
 
 {{ module_code }}
 {% endif %}
+{% if entrypoint != "evaluate" %}
+
 
 def evaluate(model, X_test, y_test) -> Dict[str, Any]:
-    """Evaluate the model and return a dictionary of metrics."""
-{% if body_code %}
-{{ body_code | indent(4, first=true) }}
-    if "metrics" in locals() and isinstance(locals()["metrics"], dict):
-        return locals()["metrics"]
+{% if entrypoint %}
+    """Delegate to the notebook function ``{{ entrypoint }}``."""
+    from mlplant_runtime import call_flexible, numeric_metrics
 
-    inferred_metrics = {}
-    for key, value in locals().items():
-        if key in {"model", "X_test", "y_test", "y_pred", "inferred_metrics"}:
-            continue
-        if isinstance(value, (int, float)):
-            inferred_metrics[key] = float(value)
-        elif hasattr(value, "item"):
-            try:
-                inferred_metrics[key] = float(value.item())
-            except Exception:
-                continue
-
-    return inferred_metrics
-{% else %}
-    # No default metrics: only notebook-defined evaluation logic should produce metrics.
+    result = call_flexible({{ entrypoint }}, model, X_test, y_test, X_val=X_test, y_val=y_test)
+    if isinstance(result, dict):
+        return numeric_metrics(result)
+    if isinstance(result, (int, float)):
+        return {"{{ entrypoint }}": float(result)}
     return {}
+{% elif body_code %}
+    """Run the notebook's evaluation code and return its numeric results."""
+    from mlplant_runtime import numeric_metrics
+
+    X_val, y_val = X_test, y_test
+{{ body_code | indent(4, first=true) }}
+    namespace = dict(locals())
+    if isinstance(namespace.get("metrics"), dict):
+        return numeric_metrics(namespace["metrics"])
+    return numeric_metrics(namespace, exclude={"model", "X_test", "y_test", "X_val", "y_val"})
+{% else %}
+    """No evaluate step in the notebook: built-in metrics only."""
+    return {}
+{% endif %}
 {% endif %}

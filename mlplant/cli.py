@@ -1,8 +1,11 @@
 """
-cli.py: mlplant command-line interface powered by Typer.
+cli.py — mlplant command-line interface (Typer).
 
-Usage:
-    mlplant build notebook.ipynb --output ./prod --port 8000 --docker --mlflow
+    mlplant init demo.ipynb                         # write an annotated example notebook
+    mlplant inspect notebook.ipynb                  # show detected steps and options
+    mlplant doctor notebook.ipynb                   # preflight diagnostics
+    mlplant build notebook.ipynb -o api --docker --ui
+    mlplant serve api                               # run the generated API locally
 """
 
 from __future__ import annotations
@@ -11,32 +14,52 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Prompt
+from rich.table import Table
 
 from mlplant import __version__
 from mlplant.builder import BuildOptions, build_project
 from mlplant.config_file import find_and_load
-from mlplant.doctor import apply_fixes, analyze_notebook, export_fix_plan, merge_requirements, to_json
+from mlplant.doctor import analyze_notebook, apply_fixes, export_fix_plan, merge_requirements, to_json
 from mlplant.parser import parse_notebook
 
 app = typer.Typer(
     name="mlplant",
     help=(
-        "[bold cyan]mlplant[/bold cyan] — MLOps framework that converts annotated "
-        "Jupyter notebooks into production-ready FastAPI projects.\n\n"
-        "[dim]Annotate your cells with [bold]mlplant.config()[/bold], "
-        "[bold]mlplant.train()[/bold], etc., then run [bold]build[/bold].[/dim]"
+        "[bold cyan]mlplant[/bold cyan] — turn annotated Jupyter notebooks into "
+        "deploy-ready FastAPI projects.\n\n"
+        "[dim]Annotate cells with [bold]mlplant.load_data(target=...)[/bold], "
+        "[bold]mlplant.train()[/bold], etc., then run [bold]mlplant build[/bold].[/dim]"
     ),
     add_completion=False,
     rich_markup_mode="rich",
+    no_args_is_help=True,
 )
 
 console = Console()
+
+
+def _can_encode(text: str) -> bool:
+    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        text.encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+# Legacy Windows consoles (cp1252) cannot print these glyphs.
+OK = "✓" if _can_encode("✓") else "OK"
+ARROW = "→" if _can_encode("→") else "->"
+
+_VALID_CI = {"", "github", "gitlab"}
+_VALID_MODES = {"flex", "strict"}
 
 
 def _version_callback(value: bool) -> None:
@@ -48,474 +71,380 @@ def _version_callback(value: bool) -> None:
 @app.callback()
 def main(
     version: bool = typer.Option(
-        False,
-        "--version",
-        "-v",
-        help="Show version and exit.",
-        callback=_version_callback,
-        is_eager=True,
+        False, "--version", "-v", help="Show version and exit.", callback=_version_callback, is_eager=True,
     ),
 ) -> None:
     pass
 
 
+def _fail(message: str, code: int = 1) -> None:
+    console.print(f"[bold red]Error:[/bold red] {message}")
+    raise typer.Exit(code=code)
+
+
+def _is_interactive() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+def _run_python(args, cwd: Path, env: Optional[dict] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+
+# ---------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------
+
 @app.command("build")
 def build(
     notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file."),
-    output: str = typer.Option(
-        "./output", "--output", "-o",
-        help="Destination directory for the generated project.",
-        rich_help_panel="Output",
-    ),
-    port: int = typer.Option(
-        8000, "--port",
-        help="Port the FastAPI/Uvicorn server will listen on.",
-        rich_help_panel="Output",
-    ),
-    title: str = typer.Option(
-        "mlplant API", "--title",
-        help="Title shown in the Swagger UI.",
-        rich_help_panel="Output",
-    ),
-    workers: int = typer.Option(
-        1, "--workers",
-        help="Number of Uvicorn worker processes.",
-        rich_help_panel="Output",
-    ),
-    docker: bool = typer.Option(
-        False, "--docker", is_flag=True,
-        help="Generate an optimised [bold]Dockerfile[/bold] and .dockerignore.",
-        rich_help_panel="Integrations",
-    ),
-    mlflow: bool = typer.Option(
-        False, "--mlflow", is_flag=True,
-        help="Inject [bold]MLflow[/bold] experiment tracking into the training step.",
-        rich_help_panel="Integrations",
-    ),
-    ci: str = typer.Option(
-        "", "--ci",
-        help="Generate a CI/CD pipeline config. Choices: [bold]github[/bold] | [bold]gitlab[/bold].",
-        rich_help_panel="Integrations",
-        metavar="PLATFORM",
-    ),
-    ui: bool = typer.Option(
-        False, "--ui", is_flag=True,
-        help="Generate a modern [bold]React[/bold] frontend scaffold for /predict.",
-        rich_help_panel="Integrations",
-    ),
-    train_after_build: bool = typer.Option(
-        True,
-        "--train/--no-train",
-        help=(
-            "Run generated train_pipeline.py right after build so model artifacts "
-            "are ready for production API startup."
-        ),
-        rich_help_panel="Integrations",
-    ),
-    mode: str = typer.Option(
-        "flex",
-        "--mode",
-        help="Build mode: flex (best-effort) or strict (fail on warnings).",
-        rich_help_panel="Safety",
-        show_default=True,
-    ),
-    smoke_test: bool = typer.Option(
-        False,
-        "--smoke-test",
-        is_flag=True,
-        help="Run a lightweight import/syntax smoke test against generated files.",
-        rich_help_panel="Safety",
-    ),
-    emit_build_report: bool = typer.Option(
-        True,
-        "--build-report/--no-build-report",
-        help="Generate mlplant_build_report.json with diagnostics and inferred decisions.",
-        rich_help_panel="Safety",
-    ),
+    output: str = typer.Option("./output", "--output", "-o", help="Destination directory.", rich_help_panel="Output"),
+    port: int = typer.Option(8000, "--port", help="Port the API listens on.", rich_help_panel="Output"),
+    title: str = typer.Option("mlplant API", "--title", help="API title (Swagger / UI).", rich_help_panel="Output"),
+    workers: int = typer.Option(1, "--workers", help="Uvicorn worker processes.", rich_help_panel="Output"),
+    api_version: str = typer.Option("1.0.0", "--api-version", help="Version reported by the API.", rich_help_panel="Output"),
+    docker: bool = typer.Option(False, "--docker", help="Generate Dockerfile, .dockerignore and docker-compose.yml.", rich_help_panel="Integrations"),
+    mlflow: bool = typer.Option(False, "--mlflow", help="Track training runs with [bold]MLflow[/bold].", rich_help_panel="Integrations"),
+    ci: str = typer.Option("", "--ci", metavar="PLATFORM", help="CI pipeline: [bold]github[/bold] | [bold]gitlab[/bold].", rich_help_panel="Integrations"),
+    ui: bool = typer.Option(False, "--ui", help="Generate the React web UI (served by the API once built).", rich_help_panel="Integrations"),
+    train_after_build: bool = typer.Option(True, "--train/--no-train", help="Run train_pipeline.py after generating.", rich_help_panel="Integrations"),
+    mode: str = typer.Option("flex", "--mode", help="flex (best effort) or strict (fail on warnings).", rich_help_panel="Safety"),
+    smoke_test: bool = typer.Option(False, "--smoke-test", help="Compile and import the generated app.", rich_help_panel="Safety"),
+    emit_build_report: bool = typer.Option(True, "--build-report/--no-build-report", help="Write mlplant_build_report.json.", rich_help_panel="Safety"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Never prompt (assume yes).", rich_help_panel="Safety"),
 ):
-    """Build a production [bold]FastAPI[/bold] project from an annotated notebook."""
-
-    # Load mlplant.yaml and use its values as fallbacks for default CLI options
-    yaml_cfg = find_and_load(Path(notebook).parent)
-    if output == "./output":
-        output = yaml_cfg.get("output", output)
-    if port == 8000:
-        port = int(yaml_cfg.get("port", port))
-    if title == "mlplant API":
-        title = yaml_cfg.get("title", title)
-    if workers == 1:
-        workers = int(yaml_cfg.get("workers", workers))
-    if not docker:
-        docker = bool(yaml_cfg.get("docker", docker))
-    if not mlflow:
-        mlflow = bool(yaml_cfg.get("mlflow", mlflow))
-    if not ci:
-        ci = yaml_cfg.get("ci", "") or ""
-    if not ui:
-        ui = bool(yaml_cfg.get("ui", ui))
-    if mode == "flex":
-        mode = str(yaml_cfg.get("mode", mode))
-    if not smoke_test:
-        smoke_test = bool(yaml_cfg.get("smoke_test", smoke_test))
-    if emit_build_report:
-        emit_build_report = bool(yaml_cfg.get("build_report", emit_build_report))
-
-    mode = str(mode).strip().lower()
-    if mode not in {"flex", "strict"}:
-        console.print("[bold red]Error:[/bold red] --mode must be 'flex' or 'strict'.")
-        raise typer.Exit(code=1)
-
+    """Build a deploy-ready [bold]FastAPI[/bold] project from an annotated notebook."""
     path = Path(notebook)
     if not path.exists():
-        console.print(f"[bold red]Error:[/bold red] Notebook not found: {path}")
-        raise typer.Exit(code=1)
+        _fail(f"Notebook not found: {path}")
 
-    console.print(Panel(f"[bold cyan]mlplant build[/bold cyan]\n{path.name} -> {output}"))
+    # mlplant.yaml values act as defaults; explicit CLI flags win.
+    cfg = find_and_load(path.parent)
+    output = output if output != "./output" else str(cfg.get("output", output))
+    port = port if port != 8000 else int(cfg.get("port", port))
+    title = title if title != "mlplant API" else str(cfg.get("title", title))
+    workers = workers if workers != 1 else int(cfg.get("workers", workers))
+    api_version = api_version if api_version != "1.0.0" else str(cfg.get("api_version", api_version))
+    docker = docker or bool(cfg.get("docker", False))
+    mlflow = mlflow or bool(cfg.get("mlflow", False))
+    ui = ui or bool(cfg.get("ui", False))
+    ci = (ci or str(cfg.get("ci", "") or "")).strip().lower()
+    mode = (mode if mode != "flex" else str(cfg.get("mode", mode))).strip().lower()
+    smoke_test = smoke_test or bool(cfg.get("smoke_test", False))
+    if emit_build_report:
+        emit_build_report = bool(cfg.get("build_report", True))
 
-    with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
-        task = progress.add_task("Parsing notebook...", total=None)
-        try:
-            parse_result = parse_notebook(notebook)
-        except Exception as exc:
-            console.print(f"[bold red]Parse error:[/bold red] {exc}")
-            raise typer.Exit(code=1)
-        progress.remove_task(task)
+    if mode not in _VALID_MODES:
+        _fail("--mode must be 'flex' or 'strict'.")
+    if ci not in _VALID_CI:
+        _fail("--ci must be 'github' or 'gitlab'.")
+    if not 1 <= port <= 65535:
+        _fail("--port must be between 1 and 65535.")
+    if workers < 1:
+        _fail("--workers must be >= 1.")
 
-    if not parse_result.detected_steps and mode == "strict":
-        console.print(
-            "[bold red]Strict mode error:[/bold red] no [bold]@mlplant.*[/bold] annotations were found."
-        )
-        raise typer.Exit(code=1)
+    console.print(Panel(f"[bold cyan]mlplant build[/bold cyan]  {path.name} {ARROW} {output}"))
+
+    try:
+        parse_result = parse_notebook(path)
+    except Exception as exc:
+        _fail(f"Could not parse notebook: {exc}")
 
     if not parse_result.detected_steps:
-        console.print("[yellow]Warning:[/yellow] No [bold]@mlplant.*[/bold] annotations found in the notebook.")
-        choice = Prompt.ask(
-            "Proceed with build anyway?",
-            choices=["yes", "no"],
-            default="no",
-        )
-        if choice == "no":
-            console.print("[dim]Build cancelled.[/dim]")
-            raise typer.Exit(code=0)
+        if mode == "strict":
+            _fail("strict mode: no mlplant annotations were found.")
+        console.print("[yellow]Warning:[/yellow] no [bold]mlplant.*[/bold] annotations found in the notebook.")
+        if not yes:
+            if not _is_interactive():
+                _fail("no annotations found (pass --yes to build anyway).")
+            if Prompt.ask("Proceed with build anyway?", choices=["yes", "no"], default="no") == "no":
+                console.print("[dim]Build cancelled.[/dim]")
+                raise typer.Exit(code=0)
 
     options = BuildOptions(
-        notebook=notebook,
+        notebook=str(path),
         output=output,
         port=port,
         title=title,
         workers=workers,
         docker=docker,
         mlflow=mlflow,
-        mlflow_tracking_uri=yaml_cfg.get("mlflow_tracking_uri", "http://localhost:5000"),
+        mlflow_tracking_uri=str(cfg.get("mlflow_tracking_uri", "http://localhost:5000")),
         ci=ci or None,
         ui=ui,
         mode=mode,
         emit_build_report=emit_build_report,
-        project=yaml_cfg.get("project", "mlplant-api"),
-        plugins=yaml_cfg.get("plugins", []),
+        api_version=api_version,
+        project=str(cfg.get("project", "mlplant-api")),
+        plugins=list(cfg.get("plugins", []) or []),
     )
 
-    steps_to_run = [
-        ("Rendering pipeline steps...", None),
-        ("Generating main API...", None),
-        ("Writing requirements.txt...", None),
-    ]
-    if docker:
-        steps_to_run.append(("Generating Dockerfile...", None))
-
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
-        task = progress.add_task("Building project...", total=None)
+        progress.add_task("Generating project...", total=None)
         try:
             destination = build_project(options)
         except Exception as exc:
-            console.print(f"[bold red]Build error:[/bold red] {exc}")
-            raise typer.Exit(code=1)
-        progress.remove_task(task)
+            progress.stop()
+            _fail(f"Build failed: {exc}")
 
-    console.print(f"\n[bold green]✓ Project successfully generated at:[/bold green] {destination.resolve()}")
-    if ui:
-        console.print("[bold green]✓ React UI generated at:[/bold green] "
-                      f"{(Path(destination) / 'ui').resolve()}")
-
-    report = options.extra.get("build_report") if isinstance(options.extra, dict) else None
-    if isinstance(report, dict):
-        warnings = report.get("warnings") or []
-        if warnings:
-            console.print("\n[yellow]Build warnings:[/yellow]")
-            for warning in warnings:
-                console.print(f"  - {warning}")
+    destination = Path(destination).resolve()
+    console.print(f"[bold green]{OK}[/bold green] Project generated at [bold]{destination}[/bold]")
+    report = options.extra.get("build_report") or {}
+    console.print(f"  steps: {', '.join(report.get('detected_steps', [])) or 'none'}")
+    if report.get("options"):
+        console.print(f"  options: {report['options']}")
+    for warning in report.get("warnings") or []:
+        console.print(f"  [yellow]![/yellow] {warning}")
 
     if smoke_test:
-        with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
-            task = progress.add_task("Running smoke test...", total=None)
-            try:
-                smoke_cmd = (
-                    "import compileall; "
-                    f"ok = compileall.compile_dir(r'{str(Path(destination).resolve())}', quiet=1); "
-                    "print('ok' if ok else 'failed')"
-                )
-                smoke = subprocess.run(
-                    [sys.executable, "-c", smoke_cmd],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-            except subprocess.CalledProcessError as exc:
-                progress.remove_task(task)
-                if exc.stdout:
-                    console.print(exc.stdout.strip())
-                if exc.stderr:
-                    console.print(exc.stderr.strip())
-                console.print("[bold red]Smoke test failed.[/bold red]")
-                raise typer.Exit(code=1)
+        check = _run_python(["-m", "compileall", "-q", "main.py", "train_pipeline.py", "src", "tests"], destination)
+        if check.returncode != 0:
+            console.print(check.stdout + check.stderr)
+            _fail("smoke test failed: generated code does not compile.")
+        check = _run_python(["-c", "import main; print(main.app.title)"], destination)
+        if check.returncode != 0:
+            console.print(check.stdout + check.stderr)
+            _fail("smoke test failed: the FastAPI app cannot be imported.")
+        console.print(f"[bold green]{OK}[/bold green] Smoke test passed (compiles and imports).")
 
-            progress.remove_task(task)
-            output = (smoke.stdout or "").strip().lower()
-            if "ok" in output:
-                console.print("[bold green]✓ Smoke test passed.[/bold green]")
-            else:
-                console.print("[bold red]Smoke test failed.[/bold red]")
-                raise typer.Exit(code=1)
-
-    if train_after_build:
-        notebook_base_dir = Path(notebook).resolve().parent
-        output_dir = Path(destination).resolve()
-
-        artifacts_dir = str((Path(destination) / "artifacts").resolve())
-        train_env = os.environ.copy()
-        train_env["MLPLANT_ARTIFACTS_DIR"] = artifacts_dir
-        train_env.setdefault("MLFLOW_LOCAL_TRACKING_URI", f"sqlite:///{(output_dir / 'artifacts' / 'mlflow.db').resolve().as_posix()}")
-
-        with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
-            task = progress.add_task("Training generated pipeline...", total=None)
-            try:
-                completed = subprocess.run(
-                    [sys.executable, str((Path(destination) / "train_pipeline.py").resolve())],
-                    cwd=str(notebook_base_dir),
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    env=train_env,
-                )
-            except subprocess.CalledProcessError as exc:
-                progress.remove_task(task)
-                if exc.stdout:
-                    console.print("\n[bold]Training stdout:[/bold]")
-                    console.print(exc.stdout.strip())
-                if exc.stderr:
-                    console.print("\n[bold]Training stderr:[/bold]")
-                    console.print(exc.stderr.strip())
-
-                stderr_lower = (exc.stderr or "").lower()
-                missing_data_error = (
-                    "filenotfounderror" in stderr_lower
-                    or "no such file or directory" in stderr_lower
-                )
-
-                if missing_data_error:
-                    console.print(
-                        "\n[bold yellow]Training warning:[/bold yellow] "
-                        "Auto-training was skipped because required dataset files "
-                        "were not found."
-                    )
-                    console.print(
-                        "[yellow]The project was generated successfully, but model artifacts "
-                        "were not created yet. Update load_data() paths or provide the dataset, "
-                        "then run train_pipeline.py manually.[/yellow]"
-                    )
-                    return
-
-                console.print("\n[bold red]Training error:[/bold red] Generated pipeline failed to run.")
-                raise typer.Exit(code=1)
-
-            progress.remove_task(task)
-            if completed.stdout:
-                console.print("\n[bold]Training output:[/bold]")
-                console.print(completed.stdout.strip())
-
-        console.print("[bold green]✓ Artifacts generated. API is ready to serve predictions.[/bold green]")
-    else:
-        console.print("[yellow]Training skipped (--no-train). Run train_pipeline.py before serving the API.[/yellow]")
-
-
-@app.command("inspect")
-def inspect(
-    notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file."),
-):
-    """Show the [bold]mlplant.*[/bold] steps detected in a notebook without generating any files."""
-    path = Path(notebook)
-    if not path.exists():
-        console.print(f"[bold red]Error:[/bold red] Notebook not found: {path}")
-        raise typer.Exit(code=1)
-
-    result = parse_notebook(notebook)
-
-    if not result.detected_steps:
-        console.print("[yellow]No @mlplant.* annotations found in the notebook.[/yellow]")
+    if not train_after_build:
+        console.print("[yellow]Training skipped (--no-train).[/yellow] Run [bold]python train_pipeline.py[/bold] before serving.")
+        _print_next_steps(destination, ui, docker, port)
         return
 
-    console.print(Panel("[bold cyan]Detected steps[/bold cyan]"))
-    for step in result.detected_steps:
-        lines_count = len(result.blocks[step].splitlines())
-        console.print(f"  [green]@mlplant.{step:<15}[/green] {lines_count} line(s)")
+    env = os.environ.copy()
+    env.setdefault("MLPLANT_ARTIFACTS_DIR", str(destination / "artifacts"))
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console, transient=True) as progress:
+        progress.add_task("Training generated pipeline...", total=None)
+        completed = _run_python(
+            [str(destination / "train_pipeline.py"), "--data-root", str(path.resolve().parent)],
+            cwd=destination,
+            env=env,
+        )
 
+    if completed.stdout.strip():
+        console.print(completed.stdout.strip(), markup=False, highlight=False)
+    if completed.returncode != 0:
+        stderr = completed.stderr or ""
+        console.print(stderr.strip()[-4000:], markup=False, highlight=False)
+        lowered = stderr.lower()
+        if "filenotfounderror" in lowered or "no such file or directory" in lowered:
+            console.print(
+                "\n[bold yellow]Training skipped:[/bold yellow] dataset files were not found. The project was "
+                "generated; fix the load_data paths (relative to the notebook folder) and run "
+                "[bold]python train_pipeline.py[/bold]."
+            )
+            _print_next_steps(destination, ui, docker, port)
+            return
+        _fail("the generated training pipeline failed (see output above).")
+
+    console.print(f"[bold green]{OK}[/bold green] Artifacts generated - the API is ready to serve predictions.")
+    _print_next_steps(destination, ui, docker, port)
+
+
+def _print_next_steps(destination: Path, ui: bool, docker: bool, port: int) -> None:
+    lines = [f"cd {destination}", f"uvicorn main:app --port {port}      # or: mlplant serve {destination}"]
+    if ui:
+        lines.append("cd ui && npm install && npm run dev     # UI with hot reload")
+    if docker:
+        lines.append("docker compose up --build")
+    console.print(Panel("\n".join(lines), title="next steps", title_align="left", border_style="dim"))
+
+
+# ---------------------------------------------------------------------------
+# serve
+# ---------------------------------------------------------------------------
+
+@app.command("serve")
+def serve(
+    project: str = typer.Argument("./output", help="Generated project directory."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
+    port: int = typer.Option(8000, "--port", help="Port."),
+    reload: bool = typer.Option(False, "--reload", help="Auto-reload on code changes."),
+):
+    """Run a generated project locally with uvicorn."""
+    directory = Path(project).resolve()
+    if not (directory / "main.py").is_file():
+        _fail(f"{directory} is not an mlplant project (main.py not found).")
+    command = [sys.executable, "-m", "uvicorn", "main:app", "--host", host, "--port", str(port)]
+    if reload:
+        command.append("--reload")
+    console.print(f"[bold cyan]Serving[/bold cyan] {directory} on http://{host}:{port}  (docs: /docs)")
+    raise typer.Exit(code=subprocess.call(command, cwd=str(directory)))
+
+
+# ---------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------
+
+@app.command("init")
+def init(
+    notebook: str = typer.Argument("mlplant_demo.ipynb", help="Where to write the example notebook."),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing file."),
+):
+    """Write an annotated example notebook (Iris, no download needed)."""
+    from mlplant.examples import write_iris_notebook
+
+    path = Path(notebook)
+    if path.exists() and not force:
+        _fail(f"{path} already exists (use --force to overwrite).")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_iris_notebook(str(path))
+    console.print(f"[bold green]{OK}[/bold green] Example notebook written to [bold]{path}[/bold]")
+    console.print(f"  next: [bold]mlplant build {path} --output ./api --ui --docker[/bold]")
+
+
+# ---------------------------------------------------------------------------
+# inspect
+# ---------------------------------------------------------------------------
+
+@app.command("inspect")
+def inspect(notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file.")):
+    """Show the steps, options and contract mlplant detects, without generating files."""
+    from mlplant.builder import split_module_body, step_entrypoint
+    from mlplant.schema_gen import infer_fields
+
+    path = Path(notebook)
+    if not path.exists():
+        _fail(f"Notebook not found: {path}")
+    result = parse_notebook(path)
+    if not result.detected_steps:
+        console.print("[yellow]No mlplant annotations found in the notebook.[/yellow]")
+        return
+
+    table = Table(title="Detected steps", title_justify="left")
+    table.add_column("step", style="green")
+    table.add_column("cells")
+    table.add_column("lines", justify="right")
+    table.add_column("style")
+    table.add_column("options")
+    for step in result.detected_steps:
+        module_code, body = split_module_body(result.blocks[step])
+        entry = step_entrypoint(step, module_code, body)
+        table.add_row(
+            step,
+            ", ".join(str(i) for i in result.cell_map.get(step, [])),
+            str(len(result.blocks[step].splitlines())),
+            f"function {entry}()" if entry else "inline code",
+            ", ".join(f"{k}={v!r}" for k, v in result.step_options.get(step, {}).items()),
+        )
+    console.print(table)
+
+    module_code, body = split_module_body(result.blocks.get("predict", ""))
+    fields = infer_fields(result, step_entrypoint("predict", module_code, body) or "predict")
+    if fields:
+        console.print("[bold]Build-time input contract[/bold] (refined from data after training): "
+                      + ", ".join(f"{f.name}:{f.python_type}" for f in fields))
+    for message in result.diagnostics:
+        console.print(f"[yellow]![/yellow] {message}")
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
 
 @app.command("doctor")
 def doctor(
     notebook: str = typer.Argument(..., help="Path to the [bold].ipynb[/bold] file."),
-    strict: bool = typer.Option(
-        False,
-        "--strict",
-        is_flag=True,
-        help="Return non-zero exit code when warnings or errors are found.",
-    ),
-    as_json: bool = typer.Option(
-        False,
-        "--json",
-        is_flag=True,
-        help="Print machine-readable JSON output.",
-    ),
-    export_fixes: str = typer.Option(
-        "",
-        "--export-fixes",
-        help="Write a JSON fix plan to this path. If omitted, no file is written.",
-    ),
-    write_requirements: str = typer.Option(
-        "",
-        "--write-requirements",
-        help="Merge inferred optional dependencies into the given requirements file.",
-    ),
-    apply: bool = typer.Option(
-        False,
-        "--apply",
-        is_flag=True,
-        help="Apply safe automatic fixes (uses dry-run by default).",
-    ),
-    dry_run: bool = typer.Option(
-        True,
-        "--dry-run/--no-dry-run",
-        help="Preview fixes without writing files (default: dry-run).",
-    ),
+    strict: bool = typer.Option(False, "--strict", help="Exit non-zero when warnings or errors are found."),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+    export_fixes: str = typer.Option("", "--export-fixes", help="Write a JSON fix plan to this path."),
+    write_requirements: str = typer.Option("", "--write-requirements", help="Merge inferred dependencies into this requirements file."),
+    apply: bool = typer.Option(False, "--apply", help="Apply safe automatic fixes (dry-run by default)."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run", help="Preview fixes without writing files."),
 ):
     """Run preflight diagnostics on a notebook before building."""
     path = Path(notebook)
     if not path.exists():
-        console.print(f"[bold red]Error:[/bold red] Notebook not found: {path}")
-        raise typer.Exit(code=1)
+        _fail(f"Notebook not found: {path}")
 
     try:
         report = analyze_notebook(path)
     except Exception as exc:
-        console.print(f"[bold red]Doctor error:[/bold red] {exc}")
-        raise typer.Exit(code=1)
+        _fail(f"doctor failed: {exc}")
 
     if as_json:
-        console.print(to_json(report))
+        print(to_json(report))
     else:
         summary = report.get("summary", {})
         console.print(Panel("[bold cyan]mlplant doctor[/bold cyan]"))
         console.print(f"Notebook: {report.get('notebook')}")
-        console.print("Detected steps: " + ", ".join(report.get("detected_steps", [])) if report.get("detected_steps") else "Detected steps: none")
+        console.print("Detected steps: " + (", ".join(report.get("detected_steps", [])) or "none"))
         console.print(
-            "Summary: "
-            f"errors={summary.get('errors', 0)} "
-            f"warnings={summary.get('warnings', 0)} "
-            f"info={summary.get('info', 0)}"
+            f"Summary: errors={summary.get('errors', 0)} warnings={summary.get('warnings', 0)} info={summary.get('info', 0)}"
         )
-
         optional_deps = report.get("inferred_optional_dependencies", [])
         if optional_deps:
             console.print("\n[bold]Inferred optional dependencies:[/bold]")
             for dep in optional_deps:
                 console.print(f"  - {dep}")
-
         issues = report.get("issues", [])
         if issues:
             console.print("\n[bold]Issues:[/bold]")
+            colors = {"error": "red", "warning": "yellow", "info": "cyan"}
             for issue in issues:
-                sev = (issue.get("severity") or "info").upper()
-                code = issue.get("code", "unknown")
-                msg = issue.get("message", "")
-                hint = issue.get("hint", "")
-                console.print(f"  {sev} {code}: {msg}")
-                if hint:
-                    console.print(f"    hint: {hint}")
+                severity = issue.get("severity") or "info"
+                console.print(
+                    f"  [{colors.get(severity, 'white')}]{severity.upper()}[/] {issue.get('code')}: {issue.get('message')}"
+                )
+                if issue.get("hint"):
+                    console.print(f"    [dim]hint: {issue['hint']}[/dim]")
         else:
             console.print("\n[bold green]No issues detected.[/bold green]")
 
     if export_fixes:
         try:
-            exported_path = export_fix_plan(report, export_fixes)
+            exported = export_fix_plan(report, export_fixes)
         except Exception as exc:
-            console.print(f"[bold red]Doctor export error:[/bold red] {exc}")
-            raise typer.Exit(code=1)
-        console.print(f"[bold green]✓ Fix plan exported:[/bold green] {exported_path}")
+            _fail(f"could not export fix plan: {exc}")
+        console.print(f"[bold green]{OK}[/bold green] Fix plan exported: {exported}")
 
     if write_requirements:
-        inferred = report.get("inferred_optional_dependencies", []) or []
         try:
-            merge_result = merge_requirements(write_requirements, inferred)
+            merged = merge_requirements(write_requirements, report.get("inferred_optional_dependencies", []) or [])
         except Exception as exc:
-            console.print(f"[bold red]Doctor requirements merge error:[/bold red] {exc}")
-            raise typer.Exit(code=1)
-
-        added = merge_result.get("added", [])
-        console.print(
-            f"[bold green]✓ Requirements updated:[/bold green] {merge_result.get('path')}"
-        )
-        if added:
-            console.print("Added dependencies:")
-            for dep in added:
-                console.print(f"  - {dep}")
-        else:
-            console.print("No new dependencies were added.")
+            _fail(f"could not merge requirements: {exc}")
+        console.print(f"[bold green]{OK}[/bold green] Requirements updated: {merged.get('path')}")
+        for dep in merged.get("added", []):
+            console.print(f"  + {dep}")
 
     if apply:
-        requirements_target = write_requirements or ""
+        requirements_target = write_requirements
         if not requirements_target:
-            default_requirements = Path(path).resolve().parent / "requirements.txt"
+            default_requirements = path.resolve().parent / "requirements.txt"
             if default_requirements.exists():
                 requirements_target = str(default_requirements)
-
         try:
-            apply_result = apply_fixes(
-                notebook_path=path,
-                report=report,
-                dry_run=dry_run,
-                requirements_path=requirements_target or None,
-            )
+            result = apply_fixes(path, report, dry_run=dry_run, requirements_path=requirements_target or None)
         except Exception as exc:
-            console.print(f"[bold red]Doctor apply error:[/bold red] {exc}")
-            raise typer.Exit(code=1)
-
-        changes = apply_result.get("changes", {})
-        mode_label = "DRY-RUN" if dry_run else "APPLIED"
-        console.print(f"\n[bold cyan]Doctor apply ({mode_label})[/bold cyan]")
+            _fail(f"could not apply fixes: {exc}")
+        changes = result.get("changes", {})
+        console.print(f"\n[bold cyan]Doctor apply ({'DRY-RUN' if dry_run else 'APPLIED'})[/bold cyan]")
         console.print(
-            "Notebook changes: "
-            f"normalized_install_lines={changes.get('normalized_plain_install_lines', 0)} "
+            f"Notebook changes: normalized_install_lines={changes.get('normalized_plain_install_lines', 0)} "
             f"stub_cells={changes.get('added_stub_cells', 0)}"
         )
-
-        missing_stubs = changes.get("missing_core_step_stubs", []) or []
-        if missing_stubs:
-            console.print("Core step stubs: " + ", ".join(missing_stubs))
-
-        req_result = apply_result.get("requirements")
-        if isinstance(req_result, dict):
-            console.print(f"Requirements target: {req_result.get('path')}")
-            added = req_result.get("added", []) or []
-            if added:
-                console.print("Requirements additions:")
-                for dep in added:
-                    console.print(f"  - {dep}")
-
+        if changes.get("missing_core_step_stubs"):
+            console.print("Core step stubs: " + ", ".join(changes["missing_core_step_stubs"]))
+        req = result.get("requirements")
+        if isinstance(req, dict):
+            console.print(f"Requirements target: {req.get('path')}")
+            for dep in req.get("added", []) or []:
+                console.print(f"  + {dep}")
         if dry_run:
-            console.print(
-                "[yellow]Dry-run only:[/yellow] rerun with [bold]--no-dry-run[/bold] to persist changes."
-            )
+            console.print("[yellow]Dry-run only:[/yellow] rerun with [bold]--no-dry-run[/bold] to persist changes.")
 
-    errors = int(report.get("summary", {}).get("errors", 0))
-    warnings = int(report.get("summary", {}).get("warnings", 0))
-    if strict and (errors > 0 or warnings > 0):
+    summary = report.get("summary", {})
+    if strict and (int(summary.get("errors", 0)) > 0 or int(summary.get("warnings", 0)) > 0):
         raise typer.Exit(code=1)
