@@ -4,34 +4,61 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlplant-cli"
-version = "0.2.1"
-description = "MLOps framework that converts exploratory Jupyter notebooks into production-ready API projects."
+version = "0.4.0"
+description = "Turn annotated Jupyter notebooks into deploy-ready FastAPI projects (API, training pipeline, Docker, CI and web UI)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
+keywords = ["mlops", "jupyter", "fastapi", "machine-learning", "deployment", "notebook"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Framework :: FastAPI",
+    "Framework :: Jupyter",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "License :: OSI Approved :: MIT License",
+]
 dependencies = [
     "nbformat>=5.9",
     "typer>=0.12",
     "jinja2>=3.1",
     "rich>=13.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
-enterprise = [
-    "pyyaml>=6.0",    # mlplant.yaml config file support
-    "pydantic>=2.0",  # generated schemas.py
+# Everything a generated project needs, to train and serve it from the same environment.
+runtime = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.11",
+    "pandas>=2.1",
+    "numpy>=1.26",
+    "scikit-learn>=1.4",
+    "joblib>=1.3",
 ]
 dev = [
+    "mlplant-cli[runtime]",
     "pytest>=8.0",
     "pytest-cov",
+    "httpx>=0.27",
 ]
+# Kept for backwards compatibility with `pip install mlplant-cli[enterprise]`.
+enterprise = ["pyyaml>=6.0", "pydantic>=2.11"]
 
 [project.scripts]
 mlplant = "mlplant.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/jpmamededs/mlplant"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["mlplant*"]
 
 [tool.setuptools.package-data]
-"mlplant.templates" = ["*.j2"]
+mlplant = ["templates/*.j2", "templates/ui/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: builds, trains and serves generated projects (slower)"]
+filterwarnings = ["ignore::DeprecationWarning"]

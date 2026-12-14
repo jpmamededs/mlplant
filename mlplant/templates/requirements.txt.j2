@@ -1,20 +1,21 @@
 # API
-fastapi>=0.111
-uvicorn[standard]>=0.29
-pydantic>=2.0
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30
+pydantic>=2.11,<3
 
-# ML
+# ML runtime (train_pipeline.py pins these to the versions used for training)
 joblib>=1.3
-pandas>=2.0
-scikit-learn>=1.4
 numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.4
 {% if mlflow %}
+
 # Experiment tracking
 mlflow>=2.12
 {% endif %}
 {% if extra_requirements %}
 
-# Notebook-specific optional dependencies (auto-detected)
+# Detected from notebook imports
 {% for dep in extra_requirements %}
 {{ dep }}
 {% endfor %}

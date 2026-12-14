@@ -1,17 +1,32 @@
-"""data_loader.py — Data ingestion."""
+"""data_loader.py — Data ingestion (from the notebook's load_data step).
 
+``load_data()`` returns the variables created by the notebook code. The training
+pipeline then resolves the training DataFrame and the target column from them
+(see the project README, section "How training data is resolved").
+"""
 import pandas as pd
-from config import *
+
+from config import *  # noqa: F401,F403
 {% if module_code %}
 
 {{ module_code }}
 {% endif %}
+{% if entrypoint != "load_data" %}
+
 
 def load_data():
-    """Load raw data and return the result."""
-{% if body_code %}
+{% if entrypoint %}
+    """Delegate to the notebook function ``{{ entrypoint }}``."""
+    return {{ entrypoint }}()
+{% elif body_code %}
+    """Run the notebook's load_data code and return its variables."""
 {{ body_code | indent(4, first=true) }}
-    return locals()
+    return dict(locals())
 {% else %}
-    pass
+    """No load_data step was annotated in the notebook."""
+    raise NotImplementedError(
+        "The notebook has no mlplant.load_data() step. Annotate the cell that loads the "
+        "training data (e.g. `mlplant.load_data(target='label')`) and rebuild."
+    )
+{% endif %}
 {% endif %}

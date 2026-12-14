@@ -1,21 +1,49 @@
 """
-builder.py: Orchestrates production project generation from parser output,
-rendering Jinja2 templates into the output directory.
+builder.py — Turns a parsed notebook into a deploy-ready FastAPI project.
+
+Pipeline:  parse notebook → adapt each step for production → render templates.
+
+Generated layout (``<output>/``)::
+
+    main.py                 FastAPI app (health, readiness, info, predict, batch, reload, UI)
+    train_pipeline.py       load → transform → split → train → evaluate → persist
+    src/config.py           notebook constants (+ safe defaults)
+    src/data_loader.py      notebook load_data step
+    src/preprocessing.py    notebook preprocessing step
+    src/features.py         notebook features step
+    src/trainer.py          notebook train step (+ default baseline when absent)
+    src/evaluate.py         notebook evaluate step
+    src/artifacts.py        artifact contract (models, metadata, input schema)
+    src/pipeline.py         shared train/serve transform (prevents skew)
+    src/predict.py          inference runtime (+ custom predict support)
+    src/schemas.py          Pydantic request/response contract
+    src/settings.py         environment-driven runtime settings
+    tests/test_api.py       API smoke tests (pytest)
+    requirements*.txt, README.md, .env.example, .gitignore
+    Dockerfile, .dockerignore, docker-compose.yml   (--docker)
+    .github/ or .gitlab-ci.yml                       (--ci)
+    ui/                                              (--ui)
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
+import io
 import json
-import re as _re
+import os
+import re
 import shutil
+import sys
+import tokenize
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from jinja2 import Environment, PackageLoader, select_autoescape
+from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
+from mlplant.deps import infer_requirements
 from mlplant.parser import parse_notebook, split_module_body
 
 # Mapping: step -> generated Python filename under src/
@@ -30,34 +58,8 @@ STEP_TO_FILENAME = {
     "predict": "predict.py",
 }
 
-# Optional dependencies inferred from notebook imports/usages.
-_MODULE_REQUIREMENTS: Dict[str, str] = {
-    "xgboost": "xgboost>=2.0",
-    "catboost": "catboost>=1.2",
-    "lightgbm": "lightgbm>=4.3",
-    "imblearn": "imbalanced-learn>=0.12",
-    "imbalanced_learn": "imbalanced-learn>=0.12",
-    "category_encoders": "category-encoders>=2.6",
-    "feature_engine": "feature-engine>=1.8",
-    "optuna": "optuna>=3.6",
-    "shap": "shap>=0.45",
-    "scipy": "scipy>=1.11",
-    "statsmodels": "statsmodels>=0.14",
-    "tensorflow": "tensorflow>=2.16",
-    "torch": "torch>=2.2",
-    "polars": "polars>=1.0",
-    "pyarrow": "pyarrow>=16.0",
-}
-
-_SYMBOL_REQUIREMENTS: Dict[str, str] = {
-    "XGBClassifier": "xgboost>=2.0",
-    "XGBRegressor": "xgboost>=2.0",
-    "CatBoostClassifier": "catboost>=1.2",
-    "CatBoostRegressor": "catboost>=1.2",
-    "LGBMClassifier": "lightgbm>=4.3",
-    "LGBMRegressor": "lightgbm>=4.3",
-    "SMOTE": "imbalanced-learn>=0.12",
-}
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+UI_TEMPLATE_DIR = TEMPLATES_DIR / "ui"
 
 
 @dataclass
@@ -75,26 +77,41 @@ class BuildOptions:
     ui: bool = False
     mode: str = "flex"  # "flex" | "strict"
     emit_build_report: bool = True
+    api_version: str = "1.0.0"
     plugins: List[str] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
 
 
 def _jinja_env() -> Environment:
-    return Environment(
+    env = Environment(
         loader=PackageLoader("mlplant", "templates"),
         autoescape=select_autoescape([]),
         keep_trailing_newline=True,
+        trim_blocks=True,
+        lstrip_blocks=True,
+        undefined=StrictUndefined,
     )
+    env.filters["pyrepr"] = repr
+    env.filters["tojson_compact"] = lambda v: json.dumps(v, ensure_ascii=False)
+    return env
 
 
 def _write_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content, encoding="utf-8", newline="\n")
 
+
+def _slug(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "mlplant-api"
+
+
+# ---------------------------------------------------------------------------
+# Request example
+# ---------------------------------------------------------------------------
 
 def _example_value(field_name: str, python_type: str):
     lname = field_name.lower()
-
     if python_type == "str":
         if "city" in lname or "cidade" in lname:
             return "sao_paulo"
@@ -103,230 +120,359 @@ def _example_value(field_name: str, python_type: str):
         if "gender" in lname or "sexo" in lname:
             return "male"
         return "sample"
-
     if python_type == "bool":
         return False
-
     if python_type == "int":
         return 1
-
     return 0.0
 
 
 def _build_request_example(fields) -> dict:
-    return {f.name: _example_value(f.name, f.python_type) for f in fields}
-
-
-def _find_logo_file(notebook_path: str) -> Optional[Path]:
-    notebook_dir = Path(notebook_path).resolve().parent
-    candidates = [
-        notebook_dir / "assets" / "mlplant.svg",
-        notebook_dir.parent / "assets" / "mlplant.svg",
-        Path(__file__).resolve().parent.parent / "assets" / "mlplant.svg",
-        Path.cwd() / "assets" / "mlplant.svg",
-    ]
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-
-    return None
-
-
-def _generate_react_ui(env: Environment, destination: Path, base_context: dict, notebook_path: str) -> None:
-    ui_context = {
-        **base_context,
-        "api_base": f"http://localhost:{base_context['port']}",
-    }
-
-    ui_files = {
-        "ui_package.json.j2": destination / "ui" / "package.json",
-        "ui_index.html.j2": destination / "ui" / "index.html",
-        "ui_vite.config.js.j2": destination / "ui" / "vite.config.js",
-        "ui_src_main.jsx.j2": destination / "ui" / "src" / "main.jsx",
-        "ui_src_app.jsx.j2": destination / "ui" / "src" / "App.jsx",
-        "ui_src_styles.css.j2": destination / "ui" / "src" / "styles.css",
-        "ui_readme.md.j2": destination / "ui" / "README.md",
-    }
-
-    for template_name, output_path in ui_files.items():
-        content = env.get_template(template_name).render(**ui_context)
-        _write_file(output_path, content)
-
-    logo_source = _find_logo_file(notebook_path)
-    logo_target = destination / "ui" / "public" / "mlplant.svg"
-    logo_target.parent.mkdir(parents=True, exist_ok=True)
-
-    if logo_source is not None:
-        shutil.copyfile(logo_source, logo_target)
-    else:
-        logo_target.write_text(
-            """<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 80\"><rect width=\"320\" height=\"80\" rx=\"16\" fill=\"#111827\"/><text x=\"24\" y=\"50\" fill=\"#f8fafc\" font-size=\"28\" font-family=\"Arial, sans-serif\">mlplant</text></svg>""",
-            encoding="utf-8",
-        )
+    example = {}
+    for f in fields:
+        if getattr(f, "default", None) is not None:
+            example[f.name] = f.default
+        else:
+            example[f.name] = _example_value(f.name, f.python_type)
+    return example
 
 
 # ---------------------------------------------------------------------------
-# Notebook → API adaptation
+# Notebook → API adaptation helpers
 # ---------------------------------------------------------------------------
 
-# Imports that belong in trainer.py, not in other modules
-_CLASSIFIER_IMPORT = _re.compile(
+_CLASSIFIER_IMPORT = re.compile(
     r"^\s*(from\s+(xgboost|catboost|lightgbm)\b"
     r"|from\s+sklearn\.(?:model_selection\b.*\btrain_test_split|.*import.*(?:Classifier|Regressor)\b)"
     r"|import\s+(?:xgboost|catboost|lightgbm)\b)",
-    _re.IGNORECASE,
+    re.IGNORECASE,
 )
-# Notebook-specific model variable names that should not leak into API modules
-_NOTEBOOK_MODEL_VAR = _re.compile(
-    r"\b(catboost_model|xgbc_model|xgb_model|lgbm_model|rf_model)\b"
+_NOTEBOOK_MODEL_VAR = re.compile(r"\b(catboost_model|xgbc_model|xgb_model|lgbm_model|rf_model)\b")
+_FOR_DFS_LOOP = re.compile(r"^\s*for\s+(\w+)\s+in\s+\[")
+_TARGET_OR_SPLIT = re.compile(
+    r"^\s*(y\s*=|y_\w+\s*=|target_col\s*=|X\s*=\s*\w+\s*$"
+    r"|.*\btrain_test_split\b"
+    r"|X_train\s*,|X_val\s*,|X_test\s*,)"
 )
-# `for df in [train_df, test_df]:` — notebook loop pattern in features cells
-_FOR_DFS_LOOP = _re.compile(r"^\s*for\s+\w+\s+in\s+\[")
+_FRAME_LIKE_NAME = re.compile(r"^(df|data|dataset|frame|train|test|raw|.*_df|df_.*|.*_data)$")
+_REDUCTIONS = {
+    "mean", "median", "sum", "std", "var", "min", "max", "count", "nunique", "unique",
+    "value_counts", "mode", "quantile", "idxmax", "idxmin", "any", "all", "corr", "item", "tolist",
+}
+_FRAME_FACTORIES = {"get_dummies", "concat", "merge", "DataFrame"}
+_KNOWN_ESTIMATOR_IMPORTS = {
+    "XGBClassifier": "from xgboost import XGBClassifier",
+    "XGBRegressor": "from xgboost import XGBRegressor",
+    "CatBoostClassifier": "from catboost import CatBoostClassifier",
+    "CatBoostRegressor": "from catboost import CatBoostRegressor",
+    "LGBMClassifier": "from lightgbm import LGBMClassifier",
+    "LGBMRegressor": "from lightgbm import LGBMRegressor",
+    "RandomForestClassifier": "from sklearn.ensemble import RandomForestClassifier",
+    "RandomForestRegressor": "from sklearn.ensemble import RandomForestRegressor",
+    "GradientBoostingClassifier": "from sklearn.ensemble import GradientBoostingClassifier",
+    "GradientBoostingRegressor": "from sklearn.ensemble import GradientBoostingRegressor",
+    "LogisticRegression": "from sklearn.linear_model import LogisticRegression",
+    "LinearRegression": "from sklearn.linear_model import LinearRegression",
+    "SVC": "from sklearn.svm import SVC",
+}
 
 
-def _adapt_for_api(step: str, module_code: str, body_code: str):
-    """Rewrite notebook-extracted code to be production API-compatible."""
+def rename_identifier(code: str, old: str, new: str) -> str:
+    """Rename a Python identifier using the tokenizer (strings/comments untouched)."""
+    if old == new or not code.strip():
+        return code
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return re.sub(rf"(?<![\w.'\"]){re.escape(old)}\b", new, code)
 
-    if step == "preprocessing":
-        # Classifier imports live in trainer.py, not preprocessing
-        cleaned_lines = [
-            l for l in module_code.splitlines() if not _CLASSIFIER_IMPORT.match(l)
-        ]
-        module_code = "\n\n".join(
-            chunk for chunk in "\n".join(cleaned_lines).split("\n\n") if chunk.strip()
-        )
-        # Adapt body: rename train_df/test_df → df; drop y/target/split lines
-        _target_or_split = _re.compile(
-            r"^\s*(y\s*=|target_col|X\s*=\s*\w+\s*$"
-            r"|.*train_test_split"
-            r"|X_train\s*,|X_val\s*,)"
-        )
-        lines, seen = [], set()
-        for line in body_code.splitlines():
-            if _target_or_split.match(line):
+    lines = code.splitlines(keepends=True)
+    # Apply replacements right-to-left per line so offsets stay valid.
+    edits: Dict[int, List[Tuple[int, int]]] = {}
+    previous = None
+    for tok in tokens:
+        if tok.type == tokenize.NAME and tok.string == old:
+            is_attribute = previous is not None and previous.type == tokenize.OP and previous.string == "."
+            if not is_attribute:
+                edits.setdefault(tok.start[0], []).append((tok.start[1], tok.end[1]))
+        if tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+            previous = tok
+    for line_no, spans in edits.items():
+        line = lines[line_no - 1]
+        for start, end in sorted(spans, reverse=True):
+            line = line[:start] + new + line[end:]
+        lines[line_no - 1] = line
+    return "".join(lines)
+
+
+def _defined_names(code: str) -> Set[str]:
+    names: Set[str] = set()
+    if not code.strip():
+        return names
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return names
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add((alias.asname or alias.name).split(".", 1)[0])
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Name):
+                        names.add(sub.id)
+    return names
+
+
+_CANONICAL_ENTRYPOINTS = {
+    "load_data": "load_data",
+    "preprocessing": "preprocess",
+    "features": "build_features",
+    "train": "train",
+    "evaluate": "evaluate",
+    "predict": "predict",
+}
+
+
+def _public_functions(module_code: str) -> List[str]:
+    try:
+        tree = ast.parse(module_code) if module_code.strip() else None
+    except SyntaxError:
+        return []
+    if tree is None:
+        return []
+    return [
+        n.name for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("_")
+    ]
+
+
+def step_entrypoint(step: str, module_code: str, body_code: str) -> str:
+    """Name of the notebook function that implements *step*, or "" for inline code.
+
+    A step is function-based when the notebook defines the canonical function
+    (``def preprocess(df)``) or when the cell only defines one public function
+    (``@mlplant.preprocessing`` on ``def clean(df)``).
+    """
+    canonical = _CANONICAL_ENTRYPOINTS.get(step)
+    if canonical is None:
+        return ""
+    functions = _public_functions(module_code)
+    if canonical in functions:
+        return canonical
+    if not body_code.strip() and len(functions) == 1:
+        return functions[0]
+    return ""
+
+
+def free_frame_variables(body: str, known: Set[str]) -> List[str]:
+    """Names read before being assigned that are used like DataFrames (``x[...]`` / ``x.attr``)."""
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return []
+
+    assigned: Set[str] = set()
+    free: List[str] = []
+    builtin_names = set(dir(builtins))
+    for stmt in tree.body:
+        comp_vars = {
+            n.id
+            for comp in ast.walk(stmt) if isinstance(comp, ast.comprehension)
+            for n in ast.walk(comp.target) if isinstance(n, ast.Name)
+        }
+        frame_used: Set[str] = set()
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.value, ast.Name):
+                frame_used.add(node.value.id)
+            if isinstance(node, ast.Call):
+                for arg in node.args:
+                    if isinstance(arg, ast.Name):
+                        frame_used.add(arg.id)
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                name = node.id
+                if (
+                    name in assigned or name in known or name in builtin_names or name in comp_vars
+                    or name.isupper() or name in free or name not in frame_used
+                ):
+                    continue
+                free.append(name)
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                assigned.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                assigned.add(node.name)
+    return free
+
+
+def _root_name(node: ast.AST) -> Optional[str]:
+    while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _produces_frame(value: ast.AST, lineage: Set[str]) -> bool:
+    """Heuristic: does *value* evaluate to a DataFrame derived from the lineage?"""
+    if isinstance(value, ast.Name):
+        return value.id in lineage
+    if isinstance(value, ast.Subscript):
+        # df["col"] is a Series; df[["a", "b"]] / df[mask] / df.loc[...] are frames.
+        if isinstance(value.slice, ast.Constant) and isinstance(value.slice.value, str):
+            return False
+        return _root_name(value) in lineage
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Attribute):
+            if func.attr in _REDUCTIONS:
+                return False
+            if func.attr in _FRAME_FACTORIES:
+                return any(
+                    isinstance(sub, ast.Name) and sub.id in lineage
+                    for arg in value.args for sub in ast.walk(arg)
+                )
+            return _produces_frame(func.value, lineage)
+        return False
+    if isinstance(value, ast.Attribute):
+        return False
+    return False
+
+
+def frame_return_variable(body: str, start: str = "df") -> str:
+    """Return the variable holding the final DataFrame of a transform step."""
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return start
+    lineage = {start}
+    result = start
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if name in {"y", "target", "labels", "label"}:
                 continue
-            line = _re.sub(r"\btrain_df\b", "df", line)
-            line = _re.sub(r"\btest_df\b", "df", line)
-            # Deduplicate identical consecutive lines (e.g., two identical get_dummies calls)
-            if line.strip() and line in seen:
-                continue
-            seen.add(line)
-            lines.append(line)
-        body_code = "\n".join(lines)
+            if _produces_frame(stmt.value, lineage):
+                lineage.add(name)
+                result = name
+    return result
 
-    elif step == "features":
-        # Unwrap `for df in [train_df, test_df]:` — body already uses `df` param
-        lines = body_code.splitlines()
-        if lines and _FOR_DFS_LOOP.match(lines[0]):
-            inner = [l for l in lines[1:] if l.strip()]
-            if inner:
-                base_indent = min(len(l) - len(l.lstrip()) for l in inner)
-                body_code = "\n".join(l[base_indent:] for l in inner if l.strip())
+
+def _strip_target_and_split_lines(body_code: str) -> str:
+    kept, seen = [], set()
+    for line in body_code.splitlines():
+        if _TARGET_OR_SPLIT.match(line) and not line.startswith((" ", "\t")):
+            continue
+        if line.strip() and line in seen and not line.startswith((" ", "\t")):
+            continue  # identical top-level statements (e.g. duplicated get_dummies for train/test)
+        seen.add(line)
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _unwrap_frame_loop(body_code: str) -> str:
+    """``for df in [train_df, test_df]: <body>`` → ``<body>`` applied to df."""
+    lines = body_code.splitlines()
+    if not lines:
+        return body_code
+    m = _FOR_DFS_LOOP.match(lines[0])
+    if not m:
+        return body_code
+    inner = [l for l in lines[1:] if l.strip()]
+    block = []
+    for l in inner:
+        if not l.startswith((" ", "\t")):
+            break
+        block.append(l)
+    if not block:
+        return body_code
+    base = min(len(l) - len(l.lstrip()) for l in block)
+    rest = lines[1 + len(block):]
+    loop_var = m.group(1)
+    unwrapped = "\n".join(l[base:] for l in block)
+    unwrapped = rename_identifier(unwrapped, loop_var, "df")
+    return "\n".join([unwrapped] + rest)
+
+
+def _adapt_transform_step(module_code: str, body_code: str, known: Set[str]) -> Tuple[str, str, str]:
+    cleaned_lines = [l for l in module_code.splitlines() if not _CLASSIFIER_IMPORT.match(l)]
+    module_code = "\n".join(cleaned_lines).strip()
+
+    body_code = _unwrap_frame_loop(body_code)
+    body_code = _strip_target_and_split_lines(body_code)
+
+    free = free_frame_variables(body_code, known | _defined_names(module_code))
+    if "df" not in free:
+        frames = [n for n in free if _FRAME_LIKE_NAME.match(n)] or (free if len(free) == 1 else [])
+        for name in frames:
+            body_code = rename_identifier(body_code, name, "df")
+    return module_code, body_code, frame_return_variable(body_code)
+
+
+def _adapt_for_api(step: str, module_code: str, body_code: str, known: Optional[Set[str]] = None):
+    """Rewrite notebook-extracted code to be production API-compatible.
+
+    Returns ``(module_code, body_code, return_var)``.
+    """
+    known = set(known or set()) | {"pd", "np"}
+    return_var = "df"
+
+    if step in {"preprocessing", "features"}:
+        module_code, body_code, return_var = _adapt_transform_step(module_code, body_code, known)
 
     elif step == "train":
-        # Inject missing classifier/model imports that body_code references
-        _KNOWN_IMPORTS = {
-            "XGBClassifier": "from xgboost import XGBClassifier",
-            "CatBoostClassifier": "from catboost import CatBoostClassifier",
-            "LGBMClassifier": "from lightgbm import LGBMClassifier",
-            "RandomForestClassifier": "from sklearn.ensemble import RandomForestClassifier",
-            "GradientBoostingClassifier": "from sklearn.ensemble import GradientBoostingClassifier",
-            "LogisticRegression": "from sklearn.linear_model import LogisticRegression",
-            "SVC": "from sklearn.svm import SVC",
-            "XGBRegressor": "from xgboost import XGBRegressor",
-            "CatBoostRegressor": "from catboost import CatBoostRegressor",
-        }
         missing = [
-            imp for cls, imp in _KNOWN_IMPORTS.items()
-            if cls in body_code and imp not in module_code
+            imp for cls, imp in _KNOWN_ESTIMATOR_IMPORTS.items()
+            if re.search(rf"\b{cls}\b", body_code) and imp not in module_code
         ]
         if missing:
             module_code = "\n".join(missing) + ("\n\n" + module_code if module_code else "")
-        # Make eval_set conditional on X_val being provided
-        body_code = _re.sub(
+        body_code = re.sub(
             r"eval_set\s*=\s*\[\(X_val,\s*y_val\)\]",
-            "eval_set=[(X_val, y_val)] if X_val is not None else []",
+            "eval_set=[(X_val, y_val)] if X_val is not None else None",
             body_code,
         )
-        body_code = _re.sub(
+        body_code = re.sub(
             r"eval_set\s*=\s*\(X_val,\s*y_val\)",
             "eval_set=(X_val, y_val) if X_val is not None else None",
             body_code,
         )
-        # Keep CatBoost side artifacts under output/artifacts instead of workspace root.
-        body_code = _re.sub(
-            r"\bCatBoostClassifier\s*\(",
-            "CatBoostClassifier(train_dir=_resolve_catboost_train_dir(), ",
-            body_code,
-        )
-        body_code = _re.sub(
-            r"\bCatBoostRegressor\s*\(",
-            "CatBoostRegressor(train_dir=_resolve_catboost_train_dir(), ",
+        body_code = re.sub(
+            r"\b(CatBoost(?:Classifier|Regressor))\s*\(",
+            r"\1(train_dir=_mlplant_catboost_dir(), ",
             body_code,
         )
 
     elif step == "evaluate":
-        # Drop body that uses notebook-scoped model globals; template will use generic fallback
         if _NOTEBOOK_MODEL_VAR.search(body_code):
             body_code = ""
 
-    elif step == "predict":
-        # Batch-inference notebook code must not execute at import time in the API
+    elif step in {"predict", "artifacts"}:
+        # Notebook batch-inference / dump code must not run at API import time;
+        # the artifact contract is owned by mlplant.
         body_code = ""
 
-    return module_code, body_code
-
-
-def _detect_extra_requirements(parse_result) -> List[str]:
-    """Infer optional pip dependencies from notebook-imported code."""
-    requirements: Set[str] = set()
-    combined_code = "\n\n".join(parse_result.blocks.values())
-
-    try:
-        tree = ast.parse(combined_code) if combined_code.strip() else None
-    except SyntaxError:
-        tree = None
-
-    if tree is not None:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".", 1)[0]
-                    req = _MODULE_REQUIREMENTS.get(root)
-                    if req:
-                        requirements.add(req)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                root = node.module.split(".", 1)[0]
-                req = _MODULE_REQUIREMENTS.get(root)
-                if req:
-                    requirements.add(req)
-
-    for symbol, req in _SYMBOL_REQUIREMENTS.items():
-        if symbol in combined_code:
-            requirements.add(req)
-
-    return sorted(requirements)
+    return module_code, body_code, return_var
 
 
 def _has_absolute_path_reference(code: str) -> bool:
-    """Detect hardcoded absolute paths that reduce portability."""
-    windows_abs = _re.search(r"[A-Za-z]:[\\/][^\n'\"]+", code)
-    unix_abs = _re.search(r"(^|[\s(=])/[\w./-]+", code)
-    return bool(windows_abs or unix_abs)
+    """Detect hardcoded absolute paths inside string literals."""
+    return bool(re.search(r"""['"](?:[A-Za-z]:[\\/]|/(?:home|Users|mnt|data|tmp|var|opt|content|kaggle)\b)""", code))
 
 
 def _build_warnings(parse_result, extra_requirements: List[str]) -> List[str]:
-    warnings: List[str] = []
-
-    diagnostics = getattr(parse_result, "diagnostics", []) or []
-    warnings.extend(diagnostics)
+    warnings: List[str] = list(getattr(parse_result, "diagnostics", []) or [])
 
     if not parse_result.detected_steps:
         warnings.append("No annotated mlplant steps were detected in the notebook.")
-
-    if "predict" not in parse_result.detected_steps:
-        warnings.append("No predict step was detected; generated API may not serve domain-specific predictions.")
+    else:
+        if "load_data" not in parse_result.detected_steps:
+            warnings.append("No load_data step was detected; train_pipeline.py cannot train until one is added.")
+        if "train" not in parse_result.detected_steps:
+            warnings.append("No train step was detected; a default baseline model will be trained.")
 
     combined_code = "\n\n".join(parse_result.blocks.values())
     if combined_code and _has_absolute_path_reference(combined_code):
@@ -335,20 +481,43 @@ def _build_warnings(parse_result, extra_requirements: List[str]) -> List[str]:
     return warnings
 
 
-def _write_build_report(destination: Path, report: dict) -> None:
-    _write_file(
-        destination / "mlplant_build_report.json",
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-    )
+def _relative_data_root(notebook: str, destination: Path) -> str:
+    notebook_dir = Path(notebook).resolve().parent
+    try:
+        return Path(os.path.relpath(notebook_dir, destination.resolve())).as_posix()
+    except ValueError:  # different drives on Windows
+        return notebook_dir.as_posix()
 
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
+
+def _generate_react_ui(env: Environment, destination: Path, base_context: dict) -> None:
+    """Copy the UI scaffold; ``*.j2`` files are rendered, everything else is copied verbatim."""
+    ui_root = destination / "ui"
+    for source in sorted(UI_TEMPLATE_DIR.rglob("*")):
+        if source.is_dir() or "__pycache__" in source.parts:
+            continue
+        relative = source.relative_to(UI_TEMPLATE_DIR)
+        if source.suffix == ".j2":
+            target = ui_root / relative.with_suffix("")
+            template_name = "ui/" + relative.as_posix()
+            _write_file(target, env.get_template(template_name).render(**base_context))
+        else:
+            target = ui_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 def build_project(options: BuildOptions) -> Path:
-    """
-    Main entry point for project generation.
-    Returns the Path of the generated output directory.
-    """
+    """Generate the project and return the output directory."""
     from mlplant.plugins import fire, load as load_plugins
-    from mlplant.schema_gen import infer_fields
+    from mlplant.schema_gen import fields_from_predict_signature, infer_fields
 
     if options.plugins:
         load_plugins(options.plugins)
@@ -356,124 +525,137 @@ def build_project(options: BuildOptions) -> Path:
     parse_result = parse_notebook(options.notebook)
     destination = Path(options.output)
     env = _jinja_env()
-    extra_requirements = _detect_extra_requirements(parse_result)
+    extra_requirements = infer_requirements(parse_result.blocks.values())
     warnings = _build_warnings(parse_result, extra_requirements)
 
     if options.mode == "strict" and warnings:
-        raise ValueError(
-            "Strict mode blocked the build due to warnings: " + " | ".join(warnings)
-        )
+        raise ValueError("Strict mode blocked the build due to warnings: " + " | ".join(warnings))
 
-    base_context = {
+    predict_code = parse_result.blocks.get("predict", "")
+    predict_module, predict_body = split_module_body(predict_code)
+    predict_entry = step_entrypoint("predict", predict_module, predict_body)
+    custom_predict = bool(predict_entry)
+    signature_fields, call_style = fields_from_predict_signature(predict_module, predict_entry or "predict")
+    fields = infer_fields(parse_result, predict_entry or "predict")
+    pipeline_options = {
+        k: v for k, v in (parse_result.options or {}).items() if k in {"target", "task", "features", "exclude"}
+    }
+
+    base_context: Dict[str, Any] = {
         "project": options.project,
+        "project_slug": _slug(options.project),
         "title": options.title,
+        "api_version": options.api_version,
         "port": options.port,
         "workers": options.workers,
         "mlflow": options.mlflow,
         "mlflow_tracking_uri": options.mlflow_tracking_uri,
         "docker": options.docker,
+        "ui": options.ui,
+        "ci": options.ci,
         "detected_steps": parse_result.detected_steps,
         "extra_requirements": extra_requirements,
+        "pipeline_options": pipeline_options,
+        "custom_predict": custom_predict,
+        "predict_entry": predict_entry,
+        "predict_call_style": call_style if custom_predict else "none",
+        "signature_contract": bool(signature_fields) and custom_predict,
+        "fields": fields,
+        "data_root": _relative_data_root(options.notebook, destination),
+        "notebook_name": Path(options.notebook).name,
+        "mlplant_version": _mlplant_version(),
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
     }
 
     fire("pre_build", options=options, parse_result=parse_result)
 
-    # 1. Generate src/<file>.py for each annotated step
-    generated_steps = set()
-    for step, code in parse_result.blocks.items():
-        filename = STEP_TO_FILENAME.get(step, f"{step}.py")
-        template = env.get_template(f"{step}.py.j2")
-        module_code, body_code = split_module_body(code)
-        module_code, body_code = _adapt_for_api(step, module_code, body_code)
-        content = template.render(
+    config_names = _defined_names(parse_result.blocks.get("config", ""))
+
+    # 1. src/<step>.py for every pipeline step (missing steps get safe defaults).
+    for step, filename in STEP_TO_FILENAME.items():
+        code = parse_result.blocks.get(step, "")
+        module_code, body_code = split_module_body(code) if code else ("", "")
+        module_code, body_code, return_var = _adapt_for_api(step, module_code, body_code, config_names)
+        entrypoint = step_entrypoint(step, module_code, body_code)
+        content = env.get_template(f"{step}.py.j2").render(
             **base_context,
             code=code,
             module_code=module_code,
             body_code=body_code,
-        )
-        path = destination / "src" / filename
-        _write_file(path, content)
-        generated_steps.add(step)
-        fire("post_step", step=step, path=path, content=content)
-
-    # 1b. Always generate core pipeline modules (with safe defaults) so
-    # build outputs are runnable even when some notebook annotations are absent.
-    for step, filename in STEP_TO_FILENAME.items():
-        if step in generated_steps:
-            continue
-        template = env.get_template(f"{step}.py.j2")
-        content = template.render(
-            **base_context,
-            code="",
-            module_code="",
-            body_code="",
+            return_var=return_var,
+            entrypoint=entrypoint,
         )
         path = destination / "src" / filename
         _write_file(path, content)
         fire("post_step", step=step, path=path, content=content)
 
-    # 2. Generate main.py (FastAPI)
-    api_content = env.get_template("main_api.py.j2").render(**base_context)
-    _write_file(destination / "main.py", api_content)
+    # 2. mlplant-owned runtime modules.
+    for template_name, relative in (
+        ("settings.py.j2", "src/settings.py"),
+        ("mlplant_runtime.py.j2", "src/mlplant_runtime.py"),
+        ("pipeline.py.j2", "src/pipeline.py"),
+        ("schemas.py.j2", "src/schemas.py"),
+        ("main_api.py.j2", "main.py"),
+        ("train_pipeline.py.j2", "train_pipeline.py"),
+        ("requirements.txt.j2", "requirements.txt"),
+        ("requirements_dev.txt.j2", "requirements-dev.txt"),
+        ("test_api.py.j2", "tests/test_api.py"),
+        ("project_readme.md.j2", "README.md"),
+        ("env_example.j2", ".env.example"),
+        ("project_gitignore.j2", ".gitignore"),
+    ):
+        _write_file(destination / relative, env.get_template(template_name).render(**base_context))
 
-    # 3. Generate src/schemas.py (Pydantic data contract)
-    fields = infer_fields(parse_result)
-    schemas_content = env.get_template("schemas.py.j2").render(**base_context, fields=fields)
-    _write_file(destination / "src" / "schemas.py", schemas_content)
+    # 3. Request payload blueprint (refined with real values after training).
+    example_path = destination / "predict_request_example.json"
+    if not example_path.exists() or not (destination / "artifacts" / "input_schema.json").exists():
+        _write_file(example_path, json.dumps(_build_request_example(fields), indent=2, ensure_ascii=False) + "\n")
 
-    # 3b. Generate a request payload blueprint for /predict.
-    request_example = _build_request_example(fields)
-    _write_file(
-        destination / "predict_request_example.json",
-        json.dumps(request_example, indent=2, ensure_ascii=False) + "\n",
-    )
-
-    # 4. Generate requirements.txt
-    req_content = env.get_template("requirements.txt.j2").render(**base_context)
-    _write_file(destination / "requirements.txt", req_content)
-
-    # 4b. Generate train_pipeline.py
-    train_pipeline_content = env.get_template("train_pipeline.py.j2").render(**base_context)
-    _write_file(destination / "train_pipeline.py", train_pipeline_content)
-
-    # 5. Dockerfile (optional)
+    # 4. Container + CI (optional).
     if options.docker:
-        docker_content = env.get_template("Dockerfile.j2").render(**base_context)
-        _write_file(destination / "Dockerfile", docker_content)
+        _write_file(destination / "Dockerfile", env.get_template("Dockerfile.j2").render(**base_context))
+        _write_file(destination / ".dockerignore", env.get_template("dockerignore.j2").render(**base_context))
+        _write_file(destination / "docker-compose.yml", env.get_template("docker_compose.yml.j2").render(**base_context))
 
-    # 6. CI/CD config (optional)
     if options.ci == "github":
-        ci_content = env.get_template("github_workflow.yaml.j2").render(**base_context)
-        _write_file(destination / ".github" / "workflows" / "mlplant-ci.yaml", ci_content)
+        _write_file(
+            destination / ".github" / "workflows" / "mlplant-ci.yaml",
+            env.get_template("github_workflow.yaml.j2").render(**base_context),
+        )
     elif options.ci == "gitlab":
-        ci_content = env.get_template("gitlab_ci.yaml.j2").render(**base_context)
-        _write_file(destination / ".gitlab-ci.yml", ci_content)
+        _write_file(destination / ".gitlab-ci.yml", env.get_template("gitlab_ci.yaml.j2").render(**base_context))
 
-    # 7. React UI scaffold (optional)
+    # 5. React UI (optional).
     if options.ui:
-        _generate_react_ui(env, destination, base_context, options.notebook)
+        _generate_react_ui(env, destination, base_context)
 
     build_report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "mlplant_version": base_context["mlplant_version"],
         "mode": options.mode,
         "notebook": str(Path(options.notebook).resolve()),
         "output": str(destination.resolve()),
         "detected_steps": parse_result.detected_steps,
+        "options": pipeline_options,
+        "custom_predict": custom_predict,
+        "predict_call_style": base_context["predict_call_style"],
+        "inferred_fields": [f.name for f in fields],
         "extra_requirements": extra_requirements,
         "warnings": warnings,
-        "flags": {
-            "docker": options.docker,
-            "mlflow": options.mlflow,
-            "ui": options.ui,
-            "ci": options.ci,
-        },
+        "flags": {"docker": options.docker, "mlflow": options.mlflow, "ui": options.ui, "ci": options.ci},
     }
 
     options.extra["build_report"] = build_report
     if options.emit_build_report:
-        _write_build_report(destination, build_report)
+        _write_file(destination / "mlplant_build_report.json", json.dumps(build_report, indent=2, ensure_ascii=False) + "\n")
 
     fire("post_build", destination=destination, options=options)
-
     return destination
 
+
+def _mlplant_version() -> str:
+    try:
+        from mlplant import __version__
+        return __version__
+    except Exception:  # pragma: no cover - defensive
+        return "0.0.0"

@@ -1,20 +1,28 @@
 """
-mlplant — MLOps framework that converts Jupyter notebooks into production-ready API projects.
+mlplant — turns annotated Jupyter notebooks into deploy-ready FastAPI projects.
 
-Usage in notebooks:
+Usage in notebooks::
+
     import mlplant
 
-    mlplant.config          # expression form — no syntax error, works anywhere
-    mlplant.Config          # PascalCase alias
+    mlplant.load_data(target="species")   # marker call (recommended), with options
+    mlplant.train()
 
-    @mlplant.config         # decorator form — only valid before a function
-    def _():
-        LEARNING_RATE = 0.01
+    @mlplant.features                     # decorator on an anonymous wrapper:
+    def _():                              # the body still runs in the notebook
+        df["area"] = df["w"] * df["h"]
 
-    # @mlplant.config       # comment form — also recognised by the parser
+    @mlplant.predict                      # decorator on a typed function:
+    def predict(w: float, h: float):      # the signature becomes the API contract
+        ...
+
+    # @mlplant.preprocessing              # comment form (zero runtime footprint)
+    mlplant.skip()                        # exclude a cell and end the sticky step
+
+See docs/annotations.md for the full reference.
 """
 
-from mlplant.decorators import _MLPlantDecorators as _deco
+from mlplant.decorators import KNOWN_OPTIONS, _MLPlantDecorators as _deco, registry
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from typing import Optional
@@ -51,6 +59,7 @@ train = _deco.train
 evaluate = _deco.evaluate
 artifacts = _deco.artifacts
 predict = _deco.predict
+skip = _deco.skip
 
 # PascalCase aliases (e.g. mlplant.Config, @mlplant.LoadData)
 Config = config
@@ -61,3 +70,10 @@ Train = train
 Evaluate = evaluate
 Artifacts = artifacts
 Predict = predict
+Skip = skip
+
+__all__ = [
+    "__version__", "registry", "KNOWN_OPTIONS",
+    "config", "load_data", "preprocessing", "features", "train", "evaluate", "artifacts", "predict", "skip",
+    "Config", "LoadData", "Preprocessing", "Features", "Train", "Evaluate", "Artifacts", "Predict", "Skip",
+]

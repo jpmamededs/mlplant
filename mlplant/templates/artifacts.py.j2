@@ -1,146 +1,166 @@
-"""artifacts.py — Model serialization and loading for production runtime."""
+"""artifacts.py — Artifact contract: models, label encoder, metadata and input schema.
+
+Layout (``$MLPLANT_ARTIFACTS_DIR`` or ``<project>/artifacts``)::
+
+    models/<name>.joblib     every fitted estimator found in the train step
+    label_encoder.joblib     classification label encoder (if any)
+    metadata.json            selected model, task, target, metrics, feature columns, versions
+    input_schema.json        API input contract learned from the training data
+"""
+from __future__ import annotations
 
 import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import joblib
-{% if 'config' in detected_steps %}
-from config import *
-{% endif %}
 
-ARTIFACTS_DIR = os.getenv("MLPLANT_ARTIFACTS_DIR", "artifacts")
-MODELS_DIR = os.path.join(ARTIFACTS_DIR, "models")
-METADATA_PATH = os.path.join(ARTIFACTS_DIR, "metadata.json")
-LABEL_ENCODER_PATH = os.path.join(ARTIFACTS_DIR, "label_encoder.joblib")
-MODEL_PATH = os.path.join(MODELS_DIR, "model.joblib")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ARTIFACT_SCHEMA_VERSION = "2.0.0"
 {% if module_code %}
 
+# --- helpers from the notebook's artifacts step ---
 {{ module_code }}
 {% endif %}
 
 
-def _ensure_dirs() -> None:
-    Path(MODELS_DIR).mkdir(parents=True, exist_ok=True)
+def artifacts_dir() -> Path:
+    custom = os.getenv("MLPLANT_ARTIFACTS_DIR", "").strip()
+    path = Path(custom) if custom else PROJECT_ROOT / "artifacts"
+    return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+
+
+def models_dir() -> Path:
+    return artifacts_dir() / "models"
+
+
+def metadata_path() -> Path:
+    return artifacts_dir() / "metadata.json"
+
+
+def input_schema_path() -> Path:
+    return artifacts_dir() / "input_schema.json"
+
+
+def label_encoder_path() -> Path:
+    return artifacts_dir() / "label_encoder.joblib"
 
 
 def _json_safe(value: Any) -> Any:
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    try:
+        from mlplant_runtime import to_native
+        return to_native(value)
+    except Exception:  # pragma: no cover
         return value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v) for v in value]
-    if hasattr(value, "item"):
-        try:
-            return value.item()
-        except Exception:
-            return str(value)
-    return str(value)
+
+
+def _write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(_json_safe(payload), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def save_runtime_bundle(
     models: Dict[str, Any],
     label_encoder: Any = None,
-    selected_model: str | None = None,
-    metrics: Dict[str, Any] | None = None,
-    extra_metadata: Dict[str, Any] | None = None,
+    selected_model: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Persist models + metadata in a deterministic artifact contract."""
+    """Persist models + metadata. Stale model files from earlier runs are removed."""
+    models = {name: model for name, model in models.items() if model is not None}
     if not models:
         raise ValueError("No trained models were provided for artifact serialization.")
 
-    _ensure_dirs()
-    model_names = []
-
+    target_dir = models_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
     for name, model in models.items():
-        if model is None:
-            continue
-        model_path = os.path.join(MODELS_DIR, f"{name}.joblib")
-        joblib.dump(model, model_path)
-        model_names.append(name)
-
-    if not model_names:
-        raise ValueError("No valid trained model objects found to persist.")
-
-    selected = selected_model if selected_model in model_names else model_names[0]
+        joblib.dump(model, target_dir / f"{name}.joblib")
+    for stale in target_dir.glob("*.joblib"):
+        if stale.stem not in models:
+            stale.unlink()
 
     if label_encoder is not None:
-        joblib.dump(label_encoder, LABEL_ENCODER_PATH)
+        joblib.dump(label_encoder, label_encoder_path())
+    elif label_encoder_path().exists():
+        label_encoder_path().unlink()
 
-    metadata = {
-        "artifact_schema_version": "1.0.0",
+    selected = selected_model if selected_model in models else next(iter(models))
+    payload = {
+        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "models": model_names,
+        "models": list(models),
         "selected_model": selected,
-        "metrics": _json_safe(metrics or {}),
-        "extra": _json_safe(extra_metadata or {}),
+        **(metadata or {}),
     }
-
-    with open(METADATA_PATH, "w", encoding="utf-8") as fp:
-        json.dump(metadata, fp, indent=2, ensure_ascii=False)
-
-    return metadata
+    _write_json(metadata_path(), payload)
+    return payload
 
 
-def load_runtime_bundle() -> Dict[str, Any]:
-    """Load runtime bundle with models, metadata and optional label encoder."""
-    if not os.path.isdir(MODELS_DIR):
-        raise RuntimeError(
-            f"Artifacts directory '{MODELS_DIR}' not found. Run training first."
-        )
+def update_metadata(**fields: Any) -> Dict[str, Any]:
+    payload = load_metadata()
+    payload.update(fields)
+    _write_json(metadata_path(), payload)
+    return payload
 
-    metadata: Dict[str, Any] = {}
-    if os.path.isfile(METADATA_PATH):
-        with open(METADATA_PATH, "r", encoding="utf-8") as fp:
-            metadata = json.load(fp)
 
-    models: Dict[str, Any] = {}
-    model_names = metadata.get("models") if isinstance(metadata, dict) else None
+def load_metadata() -> Dict[str, Any]:
+    path = metadata_path()
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
 
-    if model_names:
-        for name in model_names:
-            model_path = os.path.join(MODELS_DIR, f"{name}.joblib")
-            if os.path.isfile(model_path):
-                models[name] = joblib.load(model_path)
-    else:
-        # Backward compatibility with legacy folders that only have *.joblib files.
-        for filename in os.listdir(MODELS_DIR):
-            if filename.endswith(".joblib"):
-                name = filename[:-7]
-                models[name] = joblib.load(os.path.join(MODELS_DIR, filename))
 
+def save_input_schema(schema: Dict[str, Any]) -> None:
+    _write_json(input_schema_path(), schema)
+
+
+def load_input_schema() -> Optional[Dict[str, Any]]:
+    path = input_schema_path()
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def load_runtime_bundle(model_name: Optional[str] = None) -> Dict[str, Any]:
+    """Load models, label encoder and metadata. *model_name* overrides the selected model."""
+    directory = models_dir()
+    if not directory.is_dir():
+        raise RuntimeError(f"Artifacts directory '{directory}' not found. Run `python train_pipeline.py` first.")
+
+    metadata = load_metadata()
+    names = metadata.get("models") or [p.stem for p in sorted(directory.glob("*.joblib"))]
+    models = {name: joblib.load(directory / f"{name}.joblib") for name in names if (directory / f"{name}.joblib").is_file()}
     if not models:
-        raise RuntimeError("No trained models found in artifacts. Run training first.")
+        raise RuntimeError("No trained models found in artifacts. Run `python train_pipeline.py` first.")
 
-    label_encoder = None
-    if os.path.isfile(LABEL_ENCODER_PATH):
-        label_encoder = joblib.load(LABEL_ENCODER_PATH)
+    selected = model_name or metadata.get("selected_model")
+    if selected not in models:
+        selected = next(iter(models))
 
-    selected_model = metadata.get("selected_model") if metadata else None
-    if selected_model not in models:
-        selected_model = next(iter(models.keys()))
-
+    label_encoder = joblib.load(label_encoder_path()) if label_encoder_path().is_file() else None
     return {
         "models": models,
+        "model_name": selected,
+        "model": models[selected],
         "label_encoder": label_encoder,
-        "selected_model": selected_model,
         "metadata": metadata,
+        "input_schema": load_input_schema(),
     }
 
 
-def save_model(model: Any, path: str = MODEL_PATH) -> None:
-    """Serialize and persist a single model object."""
-{% if body_code %}
-{{ body_code | indent(4, first=true) }}
-{% else %}
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(model, path)
-{% endif %}
+def save_model(model: Any, path: Optional[str] = None) -> None:
+    """Persist a single model (kept for backwards compatibility)."""
+    destination = Path(path) if path else models_dir() / "model.joblib"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, destination)
 
 
-def load_model(path: str = MODEL_PATH):
-    """Load and return a model from disk."""
-    return joblib.load(path)
+def load_model(path: Optional[str] = None):
+    """Load a single model (kept for backwards compatibility)."""
+    return joblib.load(Path(path) if path else models_dir() / "model.joblib")

@@ -1,19 +1,33 @@
-"""features.py — Feature engineering."""
+"""features.py — Feature engineering (from the notebook's features step).
 
+Runs for BOTH training and inference through ``pipeline.prepare()``, so keep it
+deterministic: stateful transforms (scalers, imputers fitted on data) belong in
+an sklearn Pipeline inside the train step.
+"""
 import pandas as pd
-{% if 'config' in detected_steps %}
-from config import *
-{% endif %}
+
+from config import *  # noqa: F401,F403
 {% if module_code %}
 
 {{ module_code }}
 {% endif %}
+{% if entrypoint != "build_features" %}
 
-def build_features(df: pd.DataFrame):
-    """Apply feature transformations."""
-{% if body_code %}
+
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+{% if entrypoint %}
+    """Delegate to the notebook function ``{{ entrypoint }}``."""
+    from mlplant_runtime import call_flexible
+
+    result = call_flexible({{ entrypoint }}, df.copy())
+    return df if result is None else result
+{% elif body_code %}
+    """Apply the notebook code to *df* and return the transformed frame."""
+    df = df.copy()
 {{ body_code | indent(4, first=true) }}
-    return df
+    return {{ return_var }}
 {% else %}
+    """No features step was annotated in the notebook: identity transform."""
     return df
+{% endif %}
 {% endif %}

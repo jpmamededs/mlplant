@@ -1,3 +1,9 @@
-"""config.py — Global hyperparameters and constants."""
+"""config.py — Global hyperparameters and constants (from the notebook's config step)."""
+{% if code %}
 
 {{ code }}
+{% endif %}
+
+# --- mlplant defaults (only used when the notebook did not define them) ---
+RANDOM_STATE = globals().get("RANDOM_STATE", 42)
+TEST_SIZE = globals().get("TEST_SIZE", 0.2)

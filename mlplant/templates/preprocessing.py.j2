@@ -1,17 +1,33 @@
-"""preprocessing.py — Data cleaning and preprocessing."""
+"""preprocessing.py — Data cleaning (from the notebook's preprocessing step).
 
+Runs for BOTH training and inference through ``pipeline.prepare()``, so keep it
+deterministic: stateful transforms (scalers, imputers fitted on data) belong in
+an sklearn Pipeline inside the train step.
+"""
 import pandas as pd
-from config import *
+
+from config import *  # noqa: F401,F403
 {% if module_code %}
 
 {{ module_code }}
 {% endif %}
+{% if entrypoint != "preprocess" %}
 
-def preprocess(df):
-    """Apply preprocessing steps and return the result."""
-{% if body_code %}
+
+def preprocess(df: pd.DataFrame) -> pd.DataFrame:
+{% if entrypoint %}
+    """Delegate to the notebook function ``{{ entrypoint }}``."""
+    from mlplant_runtime import call_flexible
+
+    result = call_flexible({{ entrypoint }}, df.copy())
+    return df if result is None else result
+{% elif body_code %}
+    """Apply the notebook code to *df* and return the transformed frame."""
+    df = df.copy()
 {{ body_code | indent(4, first=true) }}
-    return df
+    return {{ return_var }}
 {% else %}
+    """No preprocessing step was annotated in the notebook: identity transform."""
     return df
+{% endif %}
 {% endif %}

@@ -1,0 +1,14 @@
+# docker compose up --build   →   http://localhost:{{ port }}{% if ui %} (UI){% endif %} · /docs (API)
+services:
+  api:
+    build: .
+    image: {{ project_slug }}:latest
+    ports:
+      - "{{ port }}:{{ port }}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "{{ port }}"
+      WORKERS: "{{ workers }}"
+    restart: unless-stopped
