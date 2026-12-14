@@ -46,7 +46,7 @@ def build_and_train(notebook: Path, output: Path, **options) -> Path:
     return output
 
 
-def call_api(project: Path, requests: List[dict]) -> List[dict]:
+def call_api(project: Path, requests: List[dict], env: Optional[dict] = None) -> List[dict]:
     """Run requests against the generated app with TestClient in a subprocess.
 
     Each request: {"method": "post", "path": "/predict", "json": {...}}.
@@ -74,7 +74,7 @@ def call_api(project: Path, requests: List[dict]) -> List[dict]:
     proc = subprocess.run(
         [sys.executable, "-c", script], cwd=str(project), input=json.dumps(requests),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})},
     )
     assert "@@RESULT@@" in proc.stdout, f"API call failed:\n{proc.stdout}\n{proc.stderr}"
     return json.loads(proc.stdout.split("@@RESULT@@", 1)[1])

@@ -44,7 +44,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
 from mlplant.deps import infer_requirements
-from mlplant.parser import parse_notebook, split_module_body
+from mlplant.handoff import resolve_handoffs
+from mlplant.local_modules import copy_local_modules, find_local_modules, module_sources
+from mlplant.parser import parse_sources, split_module_body
 
 # Mapping: step -> generated Python filename under src/
 STEP_TO_FILENAME = {
@@ -60,11 +62,13 @@ STEP_TO_FILENAME = {
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 UI_TEMPLATE_DIR = TEMPLATES_DIR / "ui"
+DEPLOY_TEMPLATE_DIR = TEMPLATES_DIR / "deploy"
+SUPPORTED_CLOUDS = ("azure", "gcp", "aws")
 
 
 @dataclass
 class BuildOptions:
-    notebook: str
+    notebook: str = ""                              # single source (kept for compatibility)
     output: str = "./output"
     port: int = 8000
     title: str = "mlplant API"
@@ -80,6 +84,15 @@ class BuildOptions:
     api_version: str = "1.0.0"
     plugins: List[str] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    # Several notebooks/scripts/folders/globs (one per experimentation stage). Wins over `notebook`.
+    notebooks: List[str] = field(default_factory=list)
+    # Cloud targets ("azure", "gcp", "aws") and their settings from mlplant.yaml (azure:/gcp:/aws:).
+    clouds: List[str] = field(default_factory=list)
+    cloud_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def sources(self) -> List[str]:
+        return list(self.notebooks) or ([self.notebook] if self.notebook else [])
 
 
 def _jinja_env() -> Environment:
@@ -93,6 +106,8 @@ def _jinja_env() -> Environment:
     )
     env.filters["pyrepr"] = repr
     env.filters["tojson_compact"] = lambda v: json.dumps(v, ensure_ascii=False)
+    # YAML-safe scalar (JSON is valid YAML): strings get quoted, numbers stay numbers.
+    env.filters["yaml"] = lambda v: json.dumps(v, ensure_ascii=False)
     return env
 
 
@@ -416,6 +431,26 @@ def _adapt_transform_step(module_code: str, body_code: str, known: Set[str]) -> 
     return module_code, body_code, frame_return_variable(body_code)
 
 
+def _drop_split_statements(body_code: str) -> str:
+    """Remove top-level ``X_train, X_test, ... = train_test_split(...)``: mlplant performs the split."""
+    try:
+        tree = ast.parse(body_code)
+    except SyntaxError:
+        return body_code
+    lines = body_code.splitlines()
+    spans = [
+        (node.lineno, node.end_lineno or node.lineno)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+        and _root_name(node.value.func) in {"train_test_split", "model_selection"}
+        or (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "train_test_split")
+    ]
+    for start, end in sorted(spans, reverse=True):
+        del lines[start - 1:end]
+    return "\n".join(lines)
+
+
 def _adapt_for_api(step: str, module_code: str, body_code: str, known: Optional[Set[str]] = None):
     """Rewrite notebook-extracted code to be production API-compatible.
 
@@ -428,6 +463,7 @@ def _adapt_for_api(step: str, module_code: str, body_code: str, known: Optional[
         module_code, body_code, return_var = _adapt_transform_step(module_code, body_code, known)
 
     elif step == "train":
+        body_code = _drop_split_statements(body_code)
         missing = [
             imp for cls, imp in _KNOWN_ESTIMATOR_IMPORTS.items()
             if re.search(rf"\b{cls}\b", body_code) and imp not in module_code
@@ -510,8 +546,19 @@ def _build_warnings(parse_result, extra_requirements: List[str]) -> List[str]:
     return warnings
 
 
-def _relative_data_root(notebook: str, destination: Path) -> str:
-    notebook_dir = Path(notebook).resolve().parent
+def _data_root_dir(parse_result) -> Path:
+    """Folder that load_data's relative paths refer to: the source that defines load_data."""
+    by_name = {s.name: Path(s.path) for s in parse_result.sources}
+    for name in parse_result.step_sources.get("load_data", []):
+        if name in by_name:
+            return by_name[name].resolve().parent
+    first = next((Path(s.path) for s in parse_result.sources if s.mode != "ignored"), None)
+    first = first or (Path(parse_result.sources[0].path) if parse_result.sources else Path.cwd() / "x")
+    return first.resolve().parent
+
+
+def _relative_data_root(notebook_dir: Path, destination: Path) -> str:
+    notebook_dir = Path(notebook_dir).resolve()
     try:
         return Path(os.path.relpath(notebook_dir, destination.resolve())).as_posix()
     except ValueError:  # different drives on Windows
@@ -551,11 +598,30 @@ def build_project(options: BuildOptions) -> Path:
     if options.plugins:
         load_plugins(options.plugins)
 
-    parse_result = parse_notebook(options.notebook)
+    if not options.sources:
+        raise ValueError("No notebook or source was given.")
+    clouds = [c.strip().lower() for c in options.clouds if c and c.strip()]
+    unknown = sorted(set(clouds) - set(SUPPORTED_CLOUDS))
+    if unknown:
+        raise ValueError(f"Unsupported cloud(s): {', '.join(unknown)}. Choose from {', '.join(SUPPORTED_CLOUDS)}.")
+    clouds = [c for c in SUPPORTED_CLOUDS if c in clouds]
+    if clouds:
+        options.docker = True  # every cloud target deploys the generated image
+    parse_result = parse_sources(options.sources)
+    parse_result.blocks, handoffs, handoff_notes = resolve_handoffs(parse_result.blocks)
+    parse_result.diagnostics.extend(handoff_notes)
     destination = Path(options.output)
     env = _jinja_env()
-    extra_requirements = infer_requirements(parse_result.blocks.values())
-    warnings = _build_warnings(parse_result, extra_requirements)
+
+    source_paths = [Path(s.path) for s in parse_result.sources]
+    local_modules, module_warnings = find_local_modules(source_paths, parse_result.notebook_imports.values())
+    extra_requirements = infer_requirements(list(parse_result.blocks.values()) + module_sources(local_modules))
+    if "gcp" in clouds:
+        extra_requirements = sorted(set(extra_requirements) | {"google-cloud-storage>=2.16"})  # AIP_STORAGE_URI download
+    warnings = _build_warnings(parse_result, extra_requirements) + module_warnings
+    data_root_dir = _data_root_dir(parse_result)
+    used_sources = [s.name for s in parse_result.sources if s.mode != "ignored"]
+    sources_label = used_sources[0] if len(used_sources) == 1 else f"{len(used_sources)} sources ({', '.join(used_sources)})"
 
     if options.mode == "strict" and warnings:
         raise ValueError("Strict mode blocked the build due to warnings: " + " | ".join(warnings))
@@ -590,10 +656,12 @@ def build_project(options: BuildOptions) -> Path:
         "predict_call_style": call_style if custom_predict else "none",
         "signature_contract": bool(signature_fields) and custom_predict,
         "fields": fields,
-        "data_root": _relative_data_root(options.notebook, destination),
-        "notebook_name": Path(options.notebook).name,
+        "data_root": _relative_data_root(data_root_dir, destination),
+        "notebook_name": sources_label,
         "mlplant_version": _mlplant_version(),
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "clouds": clouds,
+        "cloud_settings": {c: dict((options.cloud_settings or {}).get(c) or {}) for c in SUPPORTED_CLOUDS},
     }
 
     fire("pre_build", options=options, parse_result=parse_result)
@@ -619,6 +687,9 @@ def build_project(options: BuildOptions) -> Path:
         path = destination / "src" / filename
         _write_file(path, content)
         fire("post_step", step=step, path=path, content=content)
+
+    # 1b. Local helper modules imported by the sources (never over generated modules).
+    copied_modules = copy_local_modules(local_modules, destination / "src")
 
     # 2. mlplant-owned runtime modules.
     for template_name, relative in (
@@ -647,6 +718,19 @@ def build_project(options: BuildOptions) -> Path:
         _write_file(destination / "Dockerfile", env.get_template("Dockerfile.j2").render(**base_context))
         _write_file(destination / ".dockerignore", env.get_template("dockerignore.j2").render(**base_context))
         _write_file(destination / "docker-compose.yml", env.get_template("docker_compose.yml.j2").render(**base_context))
+        _write_file(destination / "docker-entrypoint.sh", env.get_template("docker_entrypoint.sh.j2").render(**base_context))
+
+    # 4b. Cloud provisioning (Azure ML / Vertex AI / SageMaker).
+    if clouds:
+        _write_file(destination / "deploy" / "README.md", env.get_template("deploy/README.md.j2").render(**base_context))
+        _write_file(destination / "deploy" / "_common.py", env.get_template("deploy/_common.py.j2").render(**base_context))
+        for cloud in clouds:
+            for template, target in (
+                (f"deploy/{cloud}/deploy_{cloud}.py.j2", f"deploy/{cloud}/deploy_{cloud}.py"),
+                (f"deploy/{cloud}/config.yaml.j2", f"deploy/{cloud}/config.yaml"),
+                (f"deploy/{cloud}/requirements.txt.j2", f"deploy/{cloud}/requirements.txt"),
+            ):
+                _write_file(destination / target, env.get_template(template).render(**base_context))
 
     if options.ci == "github":
         _write_file(
@@ -664,7 +748,15 @@ def build_project(options: BuildOptions) -> Path:
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "mlplant_version": base_context["mlplant_version"],
         "mode": options.mode,
-        "notebook": str(Path(options.notebook).resolve()),
+        "notebook": str(source_paths[0].resolve()) if source_paths else None,
+        "sources": [
+            {"file": s.name, "path": str(Path(s.path).resolve()), "mode": s.mode, "step": s.step, "cells": s.cells}
+            for s in parse_result.sources
+        ],
+        "step_sources": parse_result.step_sources,
+        "handoffs": [h.__dict__ for h in handoffs],
+        "local_modules": copied_modules,
+        "data_root": str(data_root_dir),
         "output": str(destination.resolve()),
         "detected_steps": parse_result.detected_steps,
         "options": pipeline_options,
@@ -673,10 +765,11 @@ def build_project(options: BuildOptions) -> Path:
         "inferred_fields": [f.name for f in fields],
         "extra_requirements": extra_requirements,
         "warnings": warnings,
-        "flags": {"docker": options.docker, "mlflow": options.mlflow, "ui": options.ui, "ci": options.ci},
+        "flags": {"docker": options.docker, "mlflow": options.mlflow, "ui": options.ui, "ci": options.ci, "clouds": clouds},
     }
 
     options.extra["build_report"] = build_report
+    options.extra["data_root"] = str(data_root_dir)
     if options.emit_build_report:
         _write_file(destination / "mlplant_build_report.json", json.dumps(build_report, indent=2, ensure_ascii=False) + "\n")
 

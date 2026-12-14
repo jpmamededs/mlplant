@@ -13,7 +13,7 @@ from typing import Dict, List, Set
 import nbformat
 
 from mlplant.deps import BASE_IMPORT_ROOTS, MODULE_REQUIREMENTS
-from mlplant.parser import AnnotationContext, detect_annotation, parse_notebook
+from mlplant.parser import AnnotationContext, detect_annotation, discover_sources, load_source_cells, parse_sources
 
 
 @dataclass
@@ -69,25 +69,28 @@ def _collect_import_roots(code: str) -> Set[str]:
     return roots
 
 
-def analyze_notebook(notebook_path: str | Path) -> dict:
-    """Run notebook diagnostics and return a structured report."""
-    path = Path(notebook_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Notebook not found: {path}")
+def analyze_notebook(notebook_path) -> dict:
+    """Run diagnostics on one notebook, or on several sources (list / folder / glob)."""
+    from mlplant.handoff import resolve_handoffs
+    from mlplant.local_modules import find_local_modules
 
-    notebook = nbformat.read(str(path), as_version=4)
-    parse_result = parse_notebook(path)
+    inputs = list(notebook_path) if isinstance(notebook_path, (list, tuple)) else [notebook_path]
+    if len(inputs) == 1 and not Path(str(inputs[0])).exists() and not any(ch in str(inputs[0]) for ch in "*?["):
+        raise FileNotFoundError(f"Notebook not found: {inputs[0]}")
+    paths = discover_sources(inputs)
+    path = paths[0]
+    parse_result = parse_sources(paths)
+    _, handoffs, _ = resolve_handoffs(parse_result.blocks)
+    local_modules, module_warnings = find_local_modules(paths, parse_result.notebook_imports.values())
 
-    ctx = AnnotationContext.from_sources(c.source or "" for c in notebook.cells if c.cell_type == "code")
+    cells = [cell for p in paths for cell in load_source_cells(p)[0]]
     step_sequence: List[str] = []
     runtime_lines = 0
     install_lines = 0
     plain_install_lines = 0
 
-    for cell in notebook.cells:
-        if cell.cell_type != "code":
-            continue
-
+    for cell in cells:
+        ctx = AnnotationContext.from_sources([cell.source])
         source = cell.source or ""
         for line in source.splitlines():
             if _RUNTIME_RE.match(line):
@@ -103,10 +106,9 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
 
     combined_code = "\n\n".join(parse_result.blocks.values())
     import_roots = _collect_import_roots(combined_code)
-    for cell in notebook.cells:
-        if cell.cell_type != "code":
-            continue
+    for cell in cells:
         import_roots.update(_collect_import_roots(cell.source or ""))
+    import_roots -= set(local_modules)
 
     stdlib_roots = set(getattr(sys, "stdlib_module_names", set()))
     unknown_third_party = sorted(
@@ -241,6 +243,25 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
                 )
             )
 
+    for message in module_warnings:
+        issues.append(DoctorIssue(severity="warning", code="local_module_name_clash", message=message,
+                                  hint="Rename the helper module; generated modules use these names."))
+
+    ignored = [s.name for s in parse_result.sources if s.mode == "ignored"]
+    if len(paths) > 1 and ignored:
+        issues.append(DoctorIssue(
+            severity="info", code="sources_ignored",
+            message=f"Ignored sources (exploration or no step keyword): {', '.join(ignored)}.",
+            hint="Annotate cells or rename the file (e.g. 03_features.ipynb) to include it.",
+        ))
+    for h in handoffs:
+        issues.append(DoctorIssue(
+            severity="info", code="file_handoff",
+            message=f"'{h.path}' is passed between notebooks ({h.writer_step or 'external'} -> {h.reader_step}); "
+                    "mlplant keeps it in memory in the generated project.",
+            hint="No action needed.",
+        ))
+
     if unknown_third_party:
         issues.append(
             DoctorIssue(
@@ -259,6 +280,8 @@ def analyze_notebook(notebook_path: str | Path) -> dict:
 
     return {
         "notebook": str(path.resolve()),
+        "sources": [{"file": s.name, "mode": s.mode, "step": s.step} for s in parse_result.sources],
+        "local_modules": sorted(local_modules),
         "detected_steps": parse_result.detected_steps,
         "step_sequence": step_sequence,
         "inferred_optional_dependencies": inferred_optional,

@@ -56,7 +56,7 @@ where = ["."]
 include = ["mlplant*"]
 
 [tool.setuptools.package-data]
-mlplant = ["templates/*.j2", "templates/ui/**/*"]
+mlplant = ["templates/*.j2", "templates/ui/**/*", "templates/deploy/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

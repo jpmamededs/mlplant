@@ -72,6 +72,21 @@ PascalCase (`mlplant.LoadData()`), aliases (`import mlplant as mp`), and cell ta
 
 Full reference: [docs/annotations.md](docs/annotations.md).
 
+### Several notebooks?
+
+One notebook per stage works too. Point mlplant at the folder (or list the files):
+
+```bash
+mlplant build notebooks/ -o api      # 01_load_data.ipynb, 02_eda.ipynb, 03_features.ipynb, 04_train.ipynb, utils.py
+```
+
+- Files are read in order (natural sort, or the order you give).
+- Unannotated notebooks take their step from their name (`03_feature_engineering` → features), and EDA notebooks are ignored.
+- Files passed between notebooks (`to_csv` / `read_csv`) become in-memory data flow, so the API never reads training files.
+- Helper modules such as `utils.py` are copied into the project.
+
+See [docs/multi-notebook.md](docs/multi-notebook.md). Try it: `mlplant init demo/ --multi`.
+
 ## 2. Build
 
 ```bash
@@ -83,6 +98,7 @@ mlplant build notebook.ipynb [OPTIONS]
   --docker                 Dockerfile (+ UI build stage), .dockerignore, docker-compose.yml
   --ui                     React UI (served by the API at "/" once built)
   --ci github|gitlab       CI pipeline running the generated tests + container smoke test
+  --cloud azure|gcp|aws    deploy/ scripts for Azure ML, Vertex AI or SageMaker (repeatable)
   --mlflow                 track runs (falls back to local SQLite when the server is down)
   --train / --no-train     run train_pipeline.py after generating (default: train)
   --mode flex|strict       strict fails on any warning
@@ -109,6 +125,7 @@ What happens during training:
 | `POST /predict` | one record, with class probabilities |
 | `POST /predict/batch` | `{"records": [...]}` |
 | `POST /reload` | reload artifacts after retraining |
+| `GET /ping`, `POST /invocations` | managed-endpoint conventions (SageMaker, Vertex AI, Azure ML) |
 | `GET /docs`, `/redoc` | interactive docs |
 
 Production defaults: env-driven settings, optional `X-API-Key` auth, CORS, GZip,
@@ -127,7 +144,21 @@ api/
 └── ui/                                                   (--ui)
 ```
 
-## 4. Web UI
+## 4. Deploy to the cloud
+
+```bash
+mlplant build notebook.ipynb -o api --cloud azure --cloud gcp --cloud aws
+python api/deploy/azure/deploy_azure.py plan     # offline check, then: all
+```
+
+Each target uses the cloud's official SDK (`azure-ai-ml`, `google-cloud-aiplatform`, `boto3`). It registers a
+**versioned model** with a model card (metrics, fingerprint, git commit, package versions) in the cloud's
+registry, pushes the generated image and deploys it to the managed endpoint: an Azure ML managed online
+endpoint, a Vertex AI endpoint, or a SageMaker endpoint with an approval gate. MLflow or experiment tracking
+points at the workspace, SageMaker managed MLflow or Vertex Experiments. The same container runs on all three.
+See [docs/cloud-deployment.md](docs/cloud-deployment.md).
+
+## 5. Web UI
 
 `--ui` generates a React 19 + Vite app styled with **Sprout**, mlplant's design system
 built exclusively on Radix assets: Radix Primitives, Radix Icons and Radix Colors (jade/sage),
@@ -145,10 +176,10 @@ npm run build                               # production: served by the API at "
 ## Other commands
 
 ```bash
-mlplant inspect notebook.ipynb     # steps, cells, style, options and build-time contract
+mlplant inspect notebook.ipynb     # steps, cells, style, options and build-time contract (also folders / many files)
 mlplant doctor notebook.ipynb      # preflight checks (--json, --strict, --export-fixes, --apply)
 mlplant serve ./api --reload       # run a generated project
-mlplant init demo.ipynb            # example notebook
+mlplant init demo.ipynb            # example notebook (--multi: a folder of stage notebooks)
 ```
 
 `doctor` flags missing steps, undeclared targets, notebook magics, absolute paths,
@@ -162,11 +193,13 @@ records, and imports that need manual dependency mapping.
 ```yaml
 output: ./api
 title: Churn API
+notebooks: [notebooks/]                # used when `mlplant build` gets no sources
 port: 8080
 docker: true
 ui: true
 ci: github
 plugins: [my_company.mlplant_plugin]   # pre_build / post_step / post_build hooks
+cloud: [azure]                         # + azure:/gcp:/aws: settings, see docs/cloud-deployment.md
 ```
 
 ## Development

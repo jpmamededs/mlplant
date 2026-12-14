@@ -41,6 +41,9 @@ The image:
 | Kubernetes / ECS | liveness `/health`, readiness `/ready`; scale with replicas, keep `WORKERS=1` per pod. |
 | Bare VM | `uvicorn main:app --host 0.0.0.0 --port $PORT --workers $WORKERS --proxy-headers` behind a reverse proxy. |
 
+Managed ML platforms (Azure ML, Vertex AI, SageMaker) with model registries and governance are covered in
+[cloud-deployment.md](cloud-deployment.md) (`--cloud`).
+
 ## Configuration
 
 | Variable | Default | |

@@ -11,7 +11,7 @@
 | MLPLANT_ROOT_PATH        | (empty)            | Prefix when served behind a reverse proxy       |
 | MLPLANT_ARTIFACTS_DIR    | ./artifacts        | Where models and metadata are read from         |
 | MLPLANT_MODEL            | (selected model)   | Serve another trained model by name             |
-| HOST / PORT / WORKERS    | 0.0.0.0/{{ port }}/{{ workers }}    | Used by ``python main.py``                      |
+| HOST / PORT / WORKERS    | 0.0.0.0/{{ port }}/{{ workers }}    | Used by ``python main.py`` (AIP_HTTP_PORT wins) |
 """
 import os
 from dataclasses import dataclass
@@ -55,7 +55,7 @@ def load_settings() -> Settings:
         docs_enabled=_bool("MLPLANT_DOCS_ENABLED", True),
         root_path=os.getenv("MLPLANT_ROOT_PATH", ""),
         host=os.getenv("HOST", "0.0.0.0"),
-        port=int(os.getenv("PORT", "{{ port }}")),
+        port=int(os.getenv("AIP_HTTP_PORT") or os.getenv("PORT") or "{{ port }}"),
         workers=int(os.getenv("WORKERS", "{{ workers }}")),
     )
 
