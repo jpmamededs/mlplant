@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 — 2026-12-14
+
+### Added
+
+- **Several notebooks as one pipeline** (spec 005): `build`/`inspect`/`doctor` accept files, folders and globs, plus `# %%` scripts. Unannotated notebooks get their step from the file name, EDA notebooks are ignored, file hand-offs between notebooks become in-memory data flow, and local helper modules (`utils.py`) are copied into the project. New: `mlplant init --multi`, `notebooks:` in `mlplant.yaml`.
+- **Cloud provisioning** (spec 006): `--cloud azure|gcp|aws` generates `deploy/<cloud>/` scripts on the official SDKs (Azure ML, Vertex AI, SageMaker). They register versioned models with a governance model card, push the image and deploy it to managed endpoints. SageMaker gets an approval gate, and tracking goes to MLflow or Vertex Experiments. The API gains `/ping` and `/invocations`, and the container reads the model from `AZUREML_MODEL_DIR`, `/opt/ml/model` or `AIP_STORAGE_URI`, accepts `AIP_HTTP_PORT` and the `serve` start command. `MLPLANT_MLFLOW_REGISTERED_MODEL` registers the estimator in MLflow.
+
+### Changed
+
+- `train_test_split` in the train step is removed (mlplant performs the split).
+- The API always exposes `GET /ping` and `POST /invocations` (managed-endpoint conventions), and the Docker image starts through `docker-entrypoint.sh` (`serve` by default; other commands pass through).
+
 ## 0.4.0 — 2026-12-13
 
 ### Added
@@ -20,10 +32,6 @@
 - Doctor checks: `target_not_declared`, `config_has_side_effects`, `stateful_transform`, `split_in_transform_step`, `missing_train_step`.
 - Spec-Driven Development: spec-kit skills, constitution, specs 001–004, docs.
 - Test-suite (unit + end-to-end).
-
-- **Cloud provisioning** (spec 006): `--cloud azure|gcp|aws` generates `deploy/<cloud>/` scripts on the official SDKs (Azure ML, Vertex AI, SageMaker). They register versioned models with a governance model card, push the image and deploy it to managed endpoints. SageMaker gets an approval gate, and tracking goes to MLflow or Vertex Experiments. The API gains `/ping` and `/invocations`, and the container reads the model from `AZUREML_MODEL_DIR`, `/opt/ml/model` or `AIP_STORAGE_URI`, accepts `AIP_HTTP_PORT` and the `serve` start command. `MLPLANT_MLFLOW_REGISTERED_MODEL` registers the estimator in MLflow.
-- **Several notebooks as one pipeline** (spec 005): `build`/`inspect`/`doctor` accept files, folders and globs, plus `# %%` scripts. Unannotated notebooks get their step from the file name, EDA notebooks are ignored, file hand-offs between notebooks become in-memory data flow, and local helper modules (`utils.py`) are copied into the project. New: `mlplant init --multi`, `notebooks:` in `mlplant.yaml`.
-- `train_test_split` in the train step is removed (mlplant performs the split).
 - Notebook-wide import resolution: imports from any cell (even unannotated) reach the generated modules that use them.
 
 ### Fixed
