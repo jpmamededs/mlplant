@@ -60,7 +60,7 @@ JSON mode, copyable response, generated cURL snippet, API-key entry, link to Swa
 
 ## Success Criteria *(mandatory)*
 
-- **SC-001**: Production bundle ≤ 100 KB gzip JS (measured: 80 KB).
+- **SC-001**: Production bundle ≤ 100 KB gzip JS (measured: 80 KB with the original stack; revised to ≤ 140 KB in spec 004).
 - **SC-002**: First prediction in ≤ 2 interactions (open page → Predict, form is pre-filled).
 
 ## Assumptions

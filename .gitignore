@@ -38,3 +38,7 @@ assets/
 
 .claude/
 .specify/
+CLAUDE.md
+docs/
+specs/
+tests/

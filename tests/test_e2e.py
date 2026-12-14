@@ -20,6 +20,12 @@ def test_iris_demo_end_to_end(workspace):
                      ".github/workflows/mlplant-ci.yaml", "artifacts/input_schema.json", "tests/test_api.py"):
         assert (project / expected).exists(), expected
 
+    ui_deps = json.loads((project / "ui" / "package.json").read_text())
+    all_deps = {**ui_deps["dependencies"], **ui_deps["devDependencies"]}
+    assert {"radix-ui", "@radix-ui/react-icons", "@radix-ui/colors"} <= set(all_deps)
+    assert not any(name.startswith(("tailwindcss", "@tailwindcss", "lucide")) for name in all_deps)
+    assert (project / "ui" / "src" / "styles" / "tokens.css").exists()
+
     example = json.loads((project / "predict_request_example.json").read_text())
     assert set(example) == {"sepal length (cm)", "sepal width (cm)", "petal length (cm)", "petal width (cm)"}
 
@@ -88,10 +94,13 @@ def test_regression_from_csv_with_categoricals_and_default_model(workspace):
     frame.loc[::50, "area"] = np.nan
     (workspace / "data").mkdir()
     frame.to_csv(workspace / "data" / "houses.csv", index=False)
+    frame.drop(columns="price").to_csv(workspace / "data" / "holdout.csv", index=False)  # same size, no target
 
     notebook = make_notebook(workspace / "houses.ipynb", [
         "import mlplant as mp",
-        'mp.load_data(target="price", exclude=["id"])\nimport pandas as pd\ndata = pd.read_csv("data/houses.csv")',
+        'mp.load_data(target="price", exclude=["id"])\nimport pandas as pd\nhouses_raw = pd.read_csv("data/houses.csv")\n'
+        'holdout_raw = pd.read_csv("data/holdout.csv")',
+        "mp.preprocessing()\ndata = houses_raw.copy()",
         "mp.preprocessing()\ndata['area'] = data['area'].fillna(100.0)",
         "mp.features()\ndata = pd.get_dummies(data, columns=['city'])\ndata = data.drop(columns=['unused_note'])",
     ])

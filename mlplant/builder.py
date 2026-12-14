@@ -160,6 +160,7 @@ _REDUCTIONS = {
     "value_counts", "mode", "quantile", "idxmax", "idxmin", "any", "all", "corr", "item", "tolist",
 }
 _FRAME_FACTORIES = {"get_dummies", "concat", "merge", "DataFrame"}
+_BUILTIN_NAMES = set(dir(builtins))
 _KNOWN_ESTIMATOR_IMPORTS = {
     "XGBClassifier": "from xgboost import XGBClassifier",
     "XGBRegressor": "from xgboost import XGBRegressor",
@@ -336,6 +337,9 @@ def _produces_frame(value: ast.AST, lineage: Set[str]) -> bool:
                     for arg in value.args for sub in ast.walk(arg)
                 )
             return _produces_frame(func.value, lineage)
+        if isinstance(func, ast.Name) and func.id not in _BUILTIN_NAMES:
+            # user helper called on the frame: sanitize(df), replace_scores(df.drop(...))
+            return any(_produces_frame(arg, lineage) for arg in value.args)
         return False
     if isinstance(value, ast.Attribute):
         return False
@@ -458,6 +462,31 @@ def _adapt_for_api(step: str, module_code: str, body_code: str, known: Optional[
     return module_code, body_code, return_var
 
 
+def resolve_missing_imports(module_code: str, body_code: str, notebook_imports: Dict[str, str]) -> str:
+    """Prepend imports (from any notebook cell) for names the step uses but never binds."""
+    if not notebook_imports:
+        return module_code
+    try:
+        trees = [ast.parse(code) for code in (module_code, body_code) if code.strip()]
+    except SyntaxError:
+        return module_code
+    loaded: Set[str] = set()
+    bound: Set[str] = set(_defined_names(module_code)) | set(_defined_names(body_code))
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                (loaded if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bound.update(a.arg for a in node.args.args + node.args.kwonlyargs + node.args.posonlyargs)
+    missing = sorted(
+        {notebook_imports[name] for name in loaded - bound if name in notebook_imports and name not in _BUILTIN_NAMES}
+    )
+    missing = [stmt for stmt in missing if stmt not in module_code]
+    if not missing:
+        return module_code
+    return "\n".join(missing) + ("\n\n" + module_code if module_code.strip() else "")
+
+
 def _has_absolute_path_reference(code: str) -> bool:
     """Detect hardcoded absolute paths inside string literals."""
     return bool(re.search(r"""['"](?:[A-Za-z]:[\\/]|/(?:home|Users|mnt|data|tmp|var|opt|content|kaggle)\b)""", code))
@@ -576,6 +605,8 @@ def build_project(options: BuildOptions) -> Path:
         code = parse_result.blocks.get(step, "")
         module_code, body_code = split_module_body(code) if code else ("", "")
         module_code, body_code, return_var = _adapt_for_api(step, module_code, body_code, config_names)
+        if step not in {"artifacts"} and (module_code or body_code):
+            module_code = resolve_missing_imports(module_code, body_code, parse_result.notebook_imports)
         entrypoint = step_entrypoint(step, module_code, body_code)
         content = env.get_template(f"{step}.py.j2").render(
             **base_context,

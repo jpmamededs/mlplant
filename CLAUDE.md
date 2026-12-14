@@ -16,6 +16,7 @@ mlplant: CLI that turns annotated Jupyter notebooks into deploy-ready FastAPI pr
 - `mlplant/` — CLI and generator (`parser.py`, `builder.py`, `schema_gen.py`, `decorators.py`, `doctor.py`, `cli.py`).
 - `mlplant/templates/*.j2` — generated project. `mlplant/templates/ui/` — React UI; only `*.j2`
   files there are rendered, `src/` is copied verbatim (JSX braces would clash with Jinja).
+- UI styling: only Sprout tokens (`--sp-*`) and Radix Primitives/Icons/Colors; see `docs/design-system.md`.
 - Jinja env uses `StrictUndefined` and `trim_blocks`/`lstrip_blocks`: every template variable must be in `base_context`.
 
 ## Commands

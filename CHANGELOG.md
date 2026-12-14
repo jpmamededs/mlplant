@@ -16,10 +16,12 @@
 - Generated `tests/`, `README.md`, `.env.example`, `.gitignore`, `requirements-dev.txt`, `.dockerignore`, `docker-compose.yml`.
 - Baseline model when the notebook has no train step.
 - CLI: `init`, `serve`, `--yes`, `--api-version`; `inspect` shows cells, style, options and contract.
-- New web UI (React 19, Vite 8, Tailwind 4, lucide, Fontsource) served by the API.
+- New web UI served by the API, styled with **Sprout**, a design system built on Radix Primitives, Radix Icons and Radix Colors with Bricolage Grotesque / Geist / Geist Mono (`docs/design-system.md`, spec 004).
 - Doctor checks: `target_not_declared`, `config_has_side_effects`, `stateful_transform`, `split_in_transform_step`, `missing_train_step`.
-- Spec-Driven Development: spec-kit skills, constitution, specs 001–003, docs.
+- Spec-Driven Development: spec-kit skills, constitution, specs 001–004, docs.
 - Test-suite (unit + end-to-end).
+
+- Notebook-wide import resolution: imports from any cell (even unannotated) reach the generated modules that use them.
 
 ### Fixed
 
@@ -27,7 +29,9 @@ See the full list in [specs/002-deploy-ready-api/spec.md](specs/002-deploy-ready
 `/predict` sent Python field names instead of column names; class labels were never decoded;
 regression was broken; preprocessing/features ran in reverse order at inference; features
 that referenced the target crashed the API; artifacts were resolved from the CWD; Windows
-consoles crashed on `✓`; CI templates ran non-existent tests; builds hung waiting for input.
+consoles crashed on `✓`; CI templates ran non-existent tests; builds hung waiting for input;
+with several DataFrames in load_data, the one without the target could be used for training;
+user helpers called on the frame (`clean = sanitize(df)`) were not recognised as the step's output.
 
 ### Changed
 

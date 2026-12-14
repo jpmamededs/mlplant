@@ -1,6 +1,7 @@
 import textwrap
 
 from mlplant.builder import (
+    resolve_missing_imports,
     _adapt_for_api,
     _has_absolute_path_reference,
     frame_return_variable,
@@ -35,6 +36,7 @@ def test_frame_return_variable_follows_lineage():
     )
     assert frame_return_variable(body) == "X"
     assert frame_return_variable("df = df.dropna()\nm = df.median()") == "df"
+    assert frame_return_variable("clean = sanitize(df.drop('Id', axis=1))\nclean = clean.fillna(0)\nn = len(clean)") == "clean"
 
 
 def test_adapt_preprocessing_renames_frame_and_drops_split():
@@ -100,3 +102,10 @@ def test_requirements_inference_and_absolute_paths():
     assert _has_absolute_path_reference("pd.read_csv('C:/data/x.csv')")
     assert _has_absolute_path_reference('open("/home/me/x.csv")')
     assert not _has_absolute_path_reference("ratio = a / b")
+
+
+def test_imports_from_any_cell_are_resolved():
+    imports = {"RidgeCV": "from sklearn.linear_model import RidgeCV", "np": "import numpy as np", "pd": "import pandas as pd"}
+    module = resolve_missing_imports("", "model = RidgeCV()\nmodel.fit(X_train, np.log(y_train))", imports)
+    assert module.splitlines() == ["from sklearn.linear_model import RidgeCV", "import numpy as np"]
+    assert resolve_missing_imports("import numpy as np", "x = np.ones(1)", imports) == "import numpy as np"

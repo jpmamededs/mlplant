@@ -3,8 +3,8 @@ const PERCENT_METRICS = /(accuracy|f1|auc|precision|recall|balanced)/i;
 export function formatMetric(name, value) {
   if (typeof value !== "number" || Number.isNaN(value)) return String(value);
   if (PERCENT_METRICS.test(name) && value >= 0 && value <= 1) return `${(value * 100).toFixed(1)}%`;
-  if (Math.abs(value) >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: 0 });
-  return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+  if (Math.abs(value) >= 1000) return value.toLocaleString("en", { maximumFractionDigits: 0 });
+  return value.toLocaleString("en", { maximumFractionDigits: 4 });
 }
 
 export function metricLabel(name) {
@@ -18,8 +18,8 @@ export function formatValue(value) {
   if (value === null || value === undefined) return "—";
   if (typeof value === "number") {
     return Number.isInteger(value)
-      ? value.toLocaleString()
-      : value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+      ? value.toLocaleString("en")
+      : value.toLocaleString("en", { maximumFractionDigits: 4 });
   }
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);

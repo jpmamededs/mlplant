@@ -1,5 +1,7 @@
 # Implementation Plan: Inference web UI
 
+> **Superseded (stack and styling)** by [004-sprout-design-system](../004-sprout-design-system/plan.md): Tailwind and lucide were replaced by Radix Primitives, Radix Icons and Radix Colors with the Sprout tokens. The user stories and requirements in the 003 spec still apply.
+
 **Branch**: `feat/smart-api-sdd` | **Date**: 2026-12-13 | **Spec**: [spec.md](spec.md)
 
 ## Summary

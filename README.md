@@ -129,10 +129,13 @@ api/
 
 ## 4. Web UI
 
-`--ui` generates a React 19 + Vite + Tailwind CSS 4 + lucide app that builds its form
-from `GET /info`: number fields with training ranges, selects for categories, switches
-for booleans, a pre-filled real example, probability bars, cURL snippet, model card,
-light/dark theme and API-key support. Responsive down to 375 px.
+`--ui` generates a React 19 + Vite app styled with **Sprout**, mlplant's design system
+built exclusively on Radix assets: Radix Primitives, Radix Icons and Radix Colors (jade/sage),
+with Bricolage Grotesque, Geist and Geist Mono as fonts. The form is built from `GET /info`:
+number fields with training ranges, selects for categories, switches for booleans, and a
+pre-filled real example. The result shows probability meters, the response or a cURL
+snippet with copy, a model card, light/dark themes and API-key support.
+It works down to 375 px. See [docs/design-system.md](docs/design-system.md).
 
 ```bash
 cd api/ui && npm install && npm run dev     # development (proxies the API)

@@ -1,6 +1,5 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
 
 // In development the UI proxies API calls to the FastAPI server, so no CORS
 // setup is needed. In production `npm run build` emits ui/dist/, which the
@@ -9,7 +8,7 @@ const API = process.env.VITE_API_PROXY || "http://127.0.0.1:{{ port }}";
 const apiPaths = ["/health", "/ready", "/info", "/predict", "/reload", "/docs", "/redoc", "/openapi.json"];
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react()],
   server: {
     port: 5173,
     proxy: Object.fromEntries(apiPaths.map((path) => [path, { target: API, changeOrigin: true }])),

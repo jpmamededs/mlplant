@@ -6,6 +6,7 @@ import pytest
 from mlplant.parser import (
     AnnotationContext,
     annotation_from_tags,
+    collect_imports,
     clean_code,
     extract_code,
     parse_annotation,
@@ -139,3 +140,8 @@ def test_parse_notebook_sticky_skip_and_options(tmp_path):
     assert "describe" not in result.blocks["load_data"] and "plot" not in str(result.blocks)
     assert result.options == {"target": "y"}
     assert result.cell_map["train"] == [5]
+
+
+def test_collect_imports_skips_noise_and_magics():
+    found = collect_imports(["%matplotlib inline\nimport numpy as np\nimport matplotlib.pyplot as plt\nfrom sklearn.linear_model import RidgeCV as R"])
+    assert found == {"np": "import numpy as np", "R": "from sklearn.linear_model import RidgeCV as R"}

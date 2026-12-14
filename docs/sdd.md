@@ -46,4 +46,5 @@ Rules for this repo (see the constitution):
 |---|---|
 | [001 Smart notebook annotations](../specs/001-smart-annotations/spec.md) | Implemented (0.4.0) |
 | [002 Deploy-ready FastAPI generation](../specs/002-deploy-ready-api/spec.md) | Implemented (0.4.0); includes the v0.3 bug list |
-| [003 Inference web UI](../specs/003-inference-ui/spec.md) | Implemented (0.4.0) |
+| [003 Inference web UI](../specs/003-inference-ui/spec.md) | Implemented (0.4.0); stack superseded by 004 |
+| [004 Sprout design system](../specs/004-sprout-design-system/spec.md) | Implemented (0.4.0) |

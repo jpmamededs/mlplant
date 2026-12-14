@@ -430,6 +430,7 @@ class ParseResult:
         options: Optional[Dict[str, Any]] = None,
         step_options: Optional[Dict[str, Dict[str, Any]]] = None,
         cell_map: Optional[Dict[str, List[int]]] = None,
+        notebook_imports: Optional[Dict[str, str]] = None,
     ):
         self.blocks = blocks
         self.metadata = metadata
@@ -437,10 +438,44 @@ class ParseResult:
         self.options: Dict[str, Any] = options or {}
         self.step_options: Dict[str, Dict[str, Any]] = step_options or {}
         self.cell_map: Dict[str, List[int]] = cell_map or {}
+        # bound name -> import statement, from every code cell (annotated or not)
+        self.notebook_imports: Dict[str, str] = notebook_imports or {}
         self.detected_steps: List[str] = [step for step in PIPELINE_ANNOTATIONS if step in blocks]
 
     def __repr__(self) -> str:
         return f"ParseResult(steps={self.detected_steps}, options={self.options})"
+
+
+_NOISE_IMPORT_ROOTS = {"matplotlib", "seaborn", "plotly", "IPython", "mlplant"}
+
+
+def collect_imports(sources: Iterable[str]) -> Dict[str, str]:
+    """Map every name bound by a top-level import in *sources* to its import statement."""
+    found: Dict[str, str] = {}
+    for source in sources:
+        code = "\n".join("" if is_notebook_runtime_line(line) else line for line in source.splitlines())
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in _NOISE_IMPORT_ROOTS:
+                        continue
+                    bound = alias.asname or alias.name.split(".")[0]
+                    stmt = f"import {alias.name}" + (f" as {alias.asname}" if alias.asname else "")
+                    found.setdefault(bound, stmt)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                if node.module.split(".")[0] in _NOISE_IMPORT_ROOTS:
+                    continue
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    stmt = f"from {node.module} import {alias.name}" + (f" as {alias.asname}" if alias.asname else "")
+                    found.setdefault(bound, stmt)
+    return found
 
 
 def parse_notebook(notebook_path: str | Path) -> ParseResult:
@@ -518,4 +553,5 @@ def parse_notebook(notebook_path: str | Path) -> ParseResult:
         options=options,
         step_options=dict(step_options),
         cell_map=dict(cell_map),
+        notebook_imports=collect_imports(c.source or "" for _, c in code_cells),
     )

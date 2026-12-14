@@ -126,7 +126,10 @@ def resolve_dataset(data: Any) -> Tuple[pd.DataFrame, str]:
                 target = value
                 break
 
-    frame = next((namespace[n] for n in _FRAME_VARS if isinstance(namespace.get(n), pd.DataFrame)), None)
+    def has_target(value: Any) -> bool:
+        return isinstance(value, pd.DataFrame) and (not target or target in value.columns)
+
+    frame = next((namespace[n] for n in _FRAME_VARS if has_target(namespace.get(n))), None)
 
     X, y = namespace.get("X"), namespace.get("y")
     if frame is None and isinstance(X, pd.DataFrame) and y is not None:
@@ -137,8 +140,10 @@ def resolve_dataset(data: Any) -> Tuple[pd.DataFrame, str]:
 
     if frame is None:
         frames = [v for k, v in namespace.items() if isinstance(v, pd.DataFrame) and not k.startswith("_")]
-        if frames:
-            frame = max(frames, key=len)
+        # e.g. train_data_raw + test_data_raw: only the training frame contains the target
+        candidates = [f for f in frames if has_target(f)] or frames
+        if candidates:
+            frame = max(candidates, key=len)
     if frame is None:
         raise ValueError("load_data() did not produce any pandas DataFrame.")
 

@@ -1,0 +1,134 @@
+/* ==========================================================================
+   Sprout — mlplant design system tokens
+   Palette: Radix Colors (jade = brand, sage = neutral, red / amber = status).
+   Light values live on :root, dark values on .dark (set before paint).
+   Components must only use the semantic --sp-* tokens below, never raw scales.
+   ========================================================================== */
+
+:root {
+  /* Typography ---------------------------------------------------------- */
+  --sp-font-display: "Bricolage Grotesque Variable", "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --sp-font-sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* Secondary text: descriptions, hints, metadata, labels, footer */
+  --sp-font-secondary: "Instrument Sans Variable", "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --sp-font-mono: "Geist Mono Variable", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --sp-text-2xs: 0.6875rem;  /* 11 */
+  --sp-text-xs: 0.75rem;     /* 12 */
+  --sp-text-sm: 0.8125rem;   /* 13 */
+  --sp-text-md: 0.875rem;    /* 14 */
+  --sp-text-lg: 1rem;        /* 16 */
+  --sp-text-xl: 1.25rem;     /* 20 */
+  --sp-text-2xl: 1.75rem;    /* 28 */
+  --sp-text-3xl: 2.5rem;     /* 40 */
+  --sp-text-4xl: 3.25rem;    /* 52 */
+
+  --sp-leading-tight: 1.15;
+  --sp-leading-snug: 1.35;
+  --sp-leading-normal: 1.55;
+  --sp-tracking-display: -0.035em;
+  --sp-tracking-tight: -0.015em;
+  --sp-tracking-caps: 0.08em;
+
+  --sp-weight-regular: 400;
+  --sp-weight-medium: 500;
+  --sp-weight-semibold: 600;
+  --sp-weight-bold: 700;
+
+  /* Space (4px grid) ---------------------------------------------------- */
+  --sp-space-1: 0.25rem;
+  --sp-space-2: 0.5rem;
+  --sp-space-3: 0.75rem;
+  --sp-space-4: 1rem;
+  --sp-space-5: 1.25rem;
+  --sp-space-6: 1.5rem;
+  --sp-space-8: 2rem;
+  --sp-space-10: 2.5rem;
+  --sp-space-12: 3rem;
+  --sp-space-16: 4rem;
+
+  /* Shape --------------------------------------------------------------- */
+  --sp-radius-1: 6px;
+  --sp-radius-2: 9px;
+  --sp-radius-3: 12px;
+  --sp-radius-4: 18px;
+  --sp-radius-full: 999px;
+
+  --sp-control-sm: 30px;
+  --sp-control-md: 38px;
+  --sp-control-lg: 46px;
+
+  /* Motion -------------------------------------------------------------- */
+  --sp-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --sp-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --sp-duration-fast: 120ms;
+  --sp-duration-base: 200ms;
+  --sp-duration-slow: 420ms;
+
+  /* Layout -------------------------------------------------------------- */
+  --sp-container: 1160px;
+  --sp-gutter: clamp(16px, 4vw, 32px);
+  --sp-z-sticky: 20;
+  --sp-z-overlay: 50;
+
+  /* Semantic colors — light ------------------------------------------- */
+  --sp-bg: var(--sage-1);
+  --sp-bg-subtle: var(--sage-2);
+  --sp-surface: #ffffff;
+  --sp-surface-raised: #ffffff;
+  --sp-surface-sunken: var(--sage-2);
+  --sp-surface-hover: var(--sage-3);
+  --sp-overlay: var(--sage-a3);
+
+  --sp-border: var(--sage-6);
+  --sp-border-subtle: var(--sage-4);
+  --sp-border-strong: var(--sage-8);
+
+  --sp-text: var(--sage-12);
+  --sp-text-muted: var(--sage-11);
+  --sp-text-faint: var(--sage-10);
+
+  --sp-accent-solid: var(--jade-9);
+  --sp-accent-solid-hover: var(--jade-10);
+  --sp-accent-on-solid: #ffffff;
+  --sp-accent-text: var(--jade-11);
+  --sp-accent-soft: var(--jade-3);
+  --sp-accent-soft-hover: var(--jade-4);
+  --sp-accent-border: var(--jade-7);
+  --sp-accent-track: var(--jade-a3);
+
+  --sp-danger-solid: var(--red-9);
+  --sp-danger-text: var(--red-11);
+  --sp-danger-soft: var(--red-3);
+  --sp-danger-border: var(--red-6);
+
+  --sp-warning-solid: var(--amber-9);
+  --sp-warning-text: var(--amber-11);
+  --sp-warning-soft: var(--amber-3);
+  --sp-warning-border: var(--amber-6);
+
+  --sp-focus-ring: 0 0 0 3px var(--jade-a5);
+  --sp-focus-ring-danger: 0 0 0 3px var(--red-a5);
+
+  /* Elevation: Sprout is flat. Surfaces are separated by borders, never by shadows. */
+}
+
+/* Semantic colors — dark --------------------------------------------- */
+.dark {
+  --sp-bg: var(--sage-1);
+  --sp-bg-subtle: var(--sage-2);
+  --sp-surface: var(--sage-2);
+  --sp-surface-raised: var(--sage-3);
+  --sp-surface-sunken: var(--sage-1);
+  --sp-surface-hover: var(--sage-4);
+  --sp-border: var(--sage-6);
+  --sp-border-subtle: var(--sage-5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --sp-duration-fast: 0ms;
+    --sp-duration-base: 0ms;
+    --sp-duration-slow: 0ms;
+  }
+}
